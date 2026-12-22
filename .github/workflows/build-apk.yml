@@ -12,11 +12,6 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - uses: android-actions/setup-android@v3
-      - name: Install Android SDK
-        run: |
-          yes | sdkmanager --licenses
-          sdkmanager "platforms;android-35" "build-tools;35.0.0"
       - name: Build APK
         run: ./gradlew --no-daemon assembleDebug
       - uses: actions/upload-artifact@v4
