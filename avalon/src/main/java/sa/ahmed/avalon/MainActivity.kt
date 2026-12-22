@@ -1424,18 +1424,29 @@ class MainActivity : Activity() {
                 val mil = if ((data[0] and 0x80) != 0) "مضاء" else "غير مضاء"
                 val count = data[0] and 0x7F
                 val monitorNames = listOf(
-                    "المحول الحفاز",
-                    "المحول الحفاز المدفأ",
-                    "نظام أبخرة الوقود",
-                    "نظام الهواء الثانوي",
-                    "مكيف الهواء",
-                    "حساس الأكسجين",
-                    "سخان حساس الأكسجين",
-                    "EGR / VVT"
+                    Triple("مراقبة الاختلال", 1, 0),
+                    Triple("نظام الوقود", 1, 1),
+                    Triple("المكونات الشاملة", 1, 2),
+                    Triple("المحول الحفاز", 2, 0),
+                    Triple("المحول الحفاز المدفأ", 2, 1),
+                    Triple("نظام أبخرة الوقود", 2, 2),
+                    Triple("الهواء الثانوي", 2, 3),
+                    Triple("مكيف الهواء", 2, 4),
+                    Triple("حساس الأكسجين", 2, 5),
+                    Triple("سخان حساس الأكسجين", 2, 6),
+                    Triple("EGR / VVT", 2, 7)
                 )
-                val monitors = monitorNames.mapIndexedNotNull { bit, name ->
-                    if ((data[1] and (1 shl bit)) == 0) null
-                    else "$name: ${if ((data[2] and (1 shl bit)) == 0) "جاهز" else "غير مكتمل"}"
+                val monitors = monitorNames.map { name ->
+                    val (label, supportByte, supportBit) = name
+                    val incompleteBit = if (supportByte == 1) supportBit + 4 else supportBit
+                    val supported = (data[supportByte] and (1 shl supportBit)) != 0
+                    if (!supported) {
+                        "$label: غير مدعوم"
+                    } else {
+                        val incompleteByte = if (supportByte == 1) 1 else 3
+                        val incomplete = (data[incompleteByte] and (1 shl incompleteBit)) != 0
+                        "$label: ${if (incomplete) "غير مكتمل" else "جاهز"}"
+                    }
                 }.joinToString("\n").ifBlank { "لم تُرجع الوحدة بيانات مراقبة مدعومة." }
                 "لمبة فحص المحرك: $mil\nعدد الأكواد المبلّغ عنها: $count\n\n$monitors"
             }
