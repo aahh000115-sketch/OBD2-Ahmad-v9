@@ -26,7 +26,7 @@
 - يوجد تطبيق منفصل في وحدة `avalon` بمعرّف `sa.ahmed.avalon`، ولا يستبدل التطبيق الأساسي.
 - اسم التطبيق `OBD2 Ahmad`، مع لوحة قابلة للتخصيص وسرعة GPS وتصدير سجل CSV.
 - يدعم Bluetooth Classic عبر ELM327 وقراءات OBD-II القياسية، منها الأكواد المخزنة/المعلّقة/الدائمة مع شرح لأكواد شائعة، Freeze Frame، الجاهزية، VIN، قراءات المحرك، وتسجيل CSV.
-- ملف APK يظهر ضمن Actions باسم `OBD2-Ahmad-APK-v4`.
+- ملف APK يظهر ضمن Actions باسم `OBD2-Ahmad-APK-v5`.
 - عداد GPS يحتاج إذن الموقع الدقيق ويعمل أثناء عرض التطبيق. لا تستخدمه لتشغيل اختبارات تسارع أو التفاعل مع الهاتف أثناء القيادة.
 - أنظمة ABS/VSC وSRS وECT وBody تتطلب واجهة وبروتوكولات متوافقة؛ لا يدّعي التطبيق دعمها. ضغط الوقود وFreeze Frame يعتمدان على دعم السيارة والمحول.
 
@@ -42,4 +42,4 @@
 - Java: 17
 - Gradle: 8.9
 - Android Gradle Plugin: 8.7.3
-- Avalon standalone Application ID: `sa.ahmed.avalon` (v4.0.0)
+- OBD2 Ahmad Application ID: `sa.ahmed.avalon` (v5.0.0)

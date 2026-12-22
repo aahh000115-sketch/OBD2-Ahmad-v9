@@ -21,6 +21,7 @@ import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.widget.*
 import java.io.IOException
 import java.io.InputStream
@@ -302,6 +303,9 @@ class MainActivity : Activity() {
 
     private fun renderDashboard() {
         dashboardGrid.removeAllViews()
+        metricTiles.values.forEach { tile ->
+            (tile.parent as? ViewGroup)?.removeView(tile)
+        }
         val visible = selectedMetrics.mapNotNull { metricTiles[it] }
         visible.chunked(2).forEach { row ->
             val container = LinearLayout(this).apply {
