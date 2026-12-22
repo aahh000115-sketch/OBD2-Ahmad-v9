@@ -13,6 +13,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
@@ -82,6 +83,7 @@ class MainActivity : Activity() {
     private val operationButtons = mutableListOf<Button>()
     private val metricViews = mutableMapOf<String, TextView>()
     private val metricTiles = mutableMapOf<String, View>()
+    private val gaugeViews = mutableMapOf<String, AnalogGauge>()
     private val selectedMetrics = linkedSetOf(
         "rpm", "speed", "coolant", "fuelPressure", "intakeTemp", "voltage"
     )
@@ -90,13 +92,14 @@ class MainActivity : Activity() {
     @Volatile private var gpsTracking = false
     @Volatile private var gpsSpeedKph: Float? = null
 
-    private val backgroundColor = Color.rgb(9, 15, 22)
-    private val panelColor = Color.rgb(18, 28, 39)
-    private val raisedColor = Color.rgb(25, 38, 51)
-    private val blue = Color.rgb(45, 205, 171)
+    private val backgroundColor = Color.rgb(5, 5, 5)
+    private val panelColor = Color.rgb(18, 19, 22)
+    private val raisedColor = Color.rgb(30, 32, 37)
+    private val blue = Color.rgb(229, 46, 45)
     private val mint = Color.rgb(78, 231, 190)
     private val muted = Color.rgb(153, 171, 187)
     private val white = Color.rgb(241, 247, 250)
+    private val gold = Color.rgb(245, 197, 24)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -195,17 +198,17 @@ class MainActivity : Activity() {
         layoutDirection = View.LAYOUT_DIRECTION_RTL
         setPadding(dp(2), dp(4), dp(2), dp(12))
 
-        val appMark = text("A", 18f, Color.rgb(7, 31, 27), true).apply {
+        val appMark = text("A", 18f, white, true).apply {
             gravity = Gravity.CENTER
-            background = rounded(mint, 15)
+            background = rounded(blue, 15)
         }
         addView(appMark, LinearLayout.LayoutParams(dp(46), dp(46)))
 
         val titleColumn = LinearLayout(this@MainActivity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(11), 0, dp(8), 0)
-            addView(text("OBD2 Ahmad", 19f, white, true))
-            addView(text("TOYOTA AVALON  •  2015  •  V9", 10f, muted, true))
+            addView(text("CARCODING", 19f, white, true))
+            addView(text("OBD2 Ahmad  •  TOYOTA AVALON 2015", 10f, muted, true))
         }
         addView(titleColumn, LinearLayout.LayoutParams(0, -2, 1f))
 
@@ -253,8 +256,21 @@ class MainActivity : Activity() {
         page.addView(speedCard)
 
         val liveCard = card()
-        liveCard.addView(text("البيانات الحية", 16f, white, true))
-        liveCard.addView(text("قراءات المحرك المتاحة من محول OBD-II", 11f, muted))
+        liveCard.addView(text("لوحة البيانات الحية", 16f, white, true))
+        liveCard.addView(text("عدادات حقيقية — تظهر بعد القراءة من المحول", 11f, muted))
+        val firstGaugeRow = gaugeRow(
+            gauge("coolant", "سائل التبريد", "°C", 0f, 130f, mint),
+            gauge("rpm", "دوران المحرك", "RPM", 0f, 7000f, Color.rgb(239, 68, 68))
+        )
+        val secondGaugeRow = gaugeRow(
+            gauge("throttle", "وضعية الخانق", "%", 0f, 100f, Color.rgb(239, 68, 68)),
+            gauge("voltage", "جهد النظام", "V", 9f, 16f, gold)
+        )
+        liveCard.addView(firstGaugeRow)
+        liveCard.addView(secondGaugeRow)
+        liveCard.addView(text("بيانات إضافية", 13f, white, true).apply {
+            setPadding(0, dp(12), 0, dp(2))
+        })
         dashboardGrid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         metric("rpm", "سرعة المحرك", "RPM")
         metric("speed", "سرعة السيارة", "كم/س")
@@ -483,6 +499,115 @@ class MainActivity : Activity() {
         tile.addView(text(unit, 10f, muted))
         metricTiles[key] = tile
         return tile
+    }
+
+    private fun gaugeRow(first: View, second: View) = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        layoutDirection = View.LAYOUT_DIRECTION_RTL
+        addView(first, LinearLayout.LayoutParams(0, dp(158), 1f).apply {
+            marginEnd = dp(5)
+            topMargin = dp(10)
+        })
+        addView(second, LinearLayout.LayoutParams(0, dp(158), 1f).apply {
+            marginStart = dp(5)
+            topMargin = dp(10)
+        })
+    }
+
+    private fun gauge(
+        key: String,
+        title: String,
+        unit: String,
+        minimum: Float,
+        maximum: Float,
+        accent: Int
+    ): View = AnalogGauge(title, unit, minimum, maximum, accent).also {
+        gaugeViews[key] = it
+        it.contentDescription = "$title، لا توجد قراءة بعد"
+    }
+
+    private inner class AnalogGauge(
+        private val label: String,
+        private val unit: String,
+        private val minimum: Float,
+        private val maximum: Float,
+        private val accent: Int
+    ) : View(this@MainActivity) {
+        private var reading: Float? = null
+        private val arcBounds = RectF()
+        private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(49, 50, 55)
+            style = Paint.Style.STROKE
+            strokeWidth = dp(5).toFloat()
+            strokeCap = Paint.Cap.ROUND
+        }
+        private val valuePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = white
+            typeface = Typeface.create("sans-serif", Typeface.BOLD)
+            textAlign = Paint.Align.CENTER
+        }
+        private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = muted
+            textAlign = Paint.Align.CENTER
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }
+        private val arcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = accent
+            style = Paint.Style.STROKE
+            strokeWidth = dp(5).toFloat()
+            strokeCap = Paint.Cap.ROUND
+        }
+        private val needlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = accent
+            strokeWidth = dp(2).toFloat()
+            strokeCap = Paint.Cap.ROUND
+        }
+
+        init {
+            background = rounded(panelColor, 20)
+        }
+
+        fun setReading(value: Float?) {
+            reading = value?.takeIf { it.isFinite() }
+            contentDescription = "$label: ${formattedValue() ?: "غير متاح"} $unit"
+            invalidate()
+        }
+
+        private fun formattedValue(): String? = reading?.let {
+            if (unit == "V") "%.1f".format(Locale.US, it)
+            else it.toInt().toString()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val centerX = width / 2f
+            val centerY = height * 0.57f
+            val radius = minOf(width * 0.31f, height * 0.31f)
+            labelPaint.textSize = dp(11).toFloat()
+            canvas.drawText(label, centerX, dp(20).toFloat(), labelPaint)
+            arcBounds.set(centerX - radius, centerY - radius, centerX + radius, centerY + radius)
+            canvas.drawArc(arcBounds, 135f, 270f, false, trackPaint)
+
+            reading?.let { value ->
+                val normalized = ((value - minimum) / (maximum - minimum)).coerceIn(0f, 1f)
+                canvas.drawArc(arcBounds, 135f, 270f * normalized, false, arcPaint)
+                val angle = Math.toRadians((135f + 270f * normalized).toDouble())
+                val needleLength = radius * 0.76f
+                canvas.drawLine(
+                    centerX,
+                    centerY,
+                    centerX + (kotlin.math.cos(angle) * needleLength).toFloat(),
+                    centerY + (kotlin.math.sin(angle) * needleLength).toFloat(),
+                    needlePaint
+                )
+            }
+
+            canvas.drawCircle(centerX, centerY, dp(4).toFloat(), arcPaint)
+            valuePaint.textSize = dp(18).toFloat()
+            canvas.drawText(formattedValue() ?: "—", centerX, centerY + dp(28), valuePaint)
+            labelPaint.textSize = dp(9).toFloat()
+            canvas.drawText(unit, centerX, centerY + dp(44), labelPaint)
+        }
     }
 
     private fun renderDashboard() {
@@ -979,6 +1104,10 @@ class MainActivity : Activity() {
         metricViews["fuelPressure"]?.text = values.fuelPressure
         metricViews["intakeTemp"]?.text = values.intakeTemp
         metricViews["maf"]?.text = values.maf
+        gaugeViews["rpm"]?.setReading(values.rpm.toFloatOrNull())
+        gaugeViews["coolant"]?.setReading(values.coolant.toFloatOrNull())
+        gaugeViews["throttle"]?.setReading(values.throttle.toFloatOrNull())
+        gaugeViews["voltage"]?.setReading(values.voltage.toFloatOrNull())
         values.speed.toFloatOrNull()?.let { addSpeedSample(it) }
     }
 
