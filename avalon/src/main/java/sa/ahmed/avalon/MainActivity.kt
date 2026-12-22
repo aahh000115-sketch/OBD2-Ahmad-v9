@@ -46,7 +46,8 @@ class MainActivity : Activity() {
         val throttle: String,
         val voltage: String,
         val fuelPressure: String,
-        val intakeTemp: String
+        val intakeTemp: String,
+        val maf: String
     )
 
     private val spp = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
@@ -219,6 +220,7 @@ class MainActivity : Activity() {
         metric("voltage", "جهد البطارية", "V")
         metric("fuelPressure", "ضغط الوقود", "kPa")
         metric("intakeTemp", "حرارة هواء السحب", "°C")
+        metric("maf", "تدفق الهواء MAF", "g/s")
         metric("gpsSpeed", "سرعة GPS", "كم/س")
         renderDashboard()
         dashboard.addView(dashboardGrid)
@@ -244,6 +246,7 @@ class MainActivity : Activity() {
         addOperationButton(diagnostics, "الأكواد المعلّقة (Mode 07)") { readDtcMode("07", "47", "الأكواد المعلّقة") }
         addOperationButton(diagnostics, "الأكواد الدائمة (Mode 0A)") { readDtcMode("0A", "4A", "الأكواد الدائمة") }
         addOperationButton(diagnostics, "إطار التجميد") { readFreezeFrame() }
+        addOperationButton(diagnostics, "نتائج مراقبة الانبعاثات (Mode 06)") { readMonitorTests() }
         addOperationButton(diagnostics, "فحص جاهزية الانبعاثات") { readReadiness() }
         addOperationButton(diagnostics, "قراءة رقم الهيكل VIN") { readVin() }
         addOperationButton(diagnostics, "مسح أكواد المحرك") { confirmClear() }
@@ -278,7 +281,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER
             setPadding(dp(4), dp(5), dp(4), dp(5))
         })
-        page.addView(text("الإصدار 4.0  •  OBD2 Ahmad", 10f, muted).apply {
+        page.addView(text("الإصدار 7.0  •  OBD2 Ahmad", 10f, muted).apply {
             gravity = Gravity.CENTER
             setPadding(0, dp(6), 0, 0)
         })
@@ -764,6 +767,9 @@ class MainActivity : Activity() {
             ?.firstOrNull()?.let { "%d".format(Locale.US, it * 100 / 255) } ?: "غير متاح"
         val throttle = pidBytes(fastCommand("0111"), 0x11, 1)
             ?.firstOrNull()?.let { "%d".format(Locale.US, it * 100 / 255) } ?: "غير متاح"
+        val maf = pidBytes(fastCommand("0110"), 0x10, 2)
+            ?.let { "%.2f".format(Locale.US, (it[0] * 256 + it[1]) / 100.0) }
+            ?: "غير متاح"
         val fuelPressure = pidBytes(fastCommand("010A"), 0x0A, 1)
             ?.firstOrNull()?.let { (it * 3).toString() } ?: "غير متاح"
         val intakeTemp = pidBytes(fastCommand("010F"), 0x0F, 1)
@@ -772,7 +778,7 @@ class MainActivity : Activity() {
             ?.let { "%.2f".format(Locale.US, (it[0] * 256 + it[1]) / 1000.0) }
         val voltage = battery ?: Regex("""\d+(?:\.\d+)?""")
             .find(fastCommand("ATRV"))?.value ?: "غير متاح"
-        return LiveValues(rpm, speed, coolant, load, throttle, voltage, fuelPressure, intakeTemp)
+        return LiveValues(rpm, speed, coolant, load, throttle, voltage, fuelPressure, intakeTemp, maf)
     }
 
     private fun fastCommand(cmd: String): String =
@@ -791,6 +797,7 @@ class MainActivity : Activity() {
         metricViews["voltage"]?.text = values.voltage
         metricViews["fuelPressure"]?.text = values.fuelPressure
         metricViews["intakeTemp"]?.text = values.intakeTemp
+        metricViews["maf"]?.text = values.maf
         values.speed.toFloatOrNull()?.let { addSpeedSample(it) }
     }
 
@@ -800,6 +807,7 @@ class MainActivity : Activity() {
             "سرعة GPS: ${gpsSpeedKph?.let { "%.1f كم/س".format(Locale.getDefault(), it) } ?: "غير متاحة"}\n" +
             "حرارة سائل التبريد: ${values.coolant} °C\n" +
             "حرارة هواء السحب: ${values.intakeTemp} °C\n" +
+            "تدفق الهواء MAF: ${values.maf} g/s\n" +
             "ضغط الوقود (PID 0A): ${values.fuelPressure} kPa\n" +
             "حمل المحرك: ${values.load}%\n" +
             "فتحة الخانق: ${values.throttle}%\n" +
@@ -820,7 +828,7 @@ class MainActivity : Activity() {
         logging.set(true)
         synchronized(logLock) {
             if (logRows.isEmpty()) {
-                logRows.add("timestamp,rpm,obd_speed_kmh,gps_speed_kmh,coolant_c,intake_c,fuel_pressure_kpa,engine_load_pct,throttle_pct,voltage_v")
+                logRows.add("timestamp,rpm,obd_speed_kmh,gps_speed_kmh,coolant_c,intake_c,maf_g_s,fuel_pressure_kpa,engine_load_pct,throttle_pct,voltage_v")
             }
         }
         loggingButton.text = "إيقاف تسجيل البيانات"
@@ -839,6 +847,7 @@ class MainActivity : Activity() {
                         gps,
                         values.coolant,
                         values.intakeTemp,
+                        values.maf,
                         values.fuelPressure,
                         values.load,
                         values.throttle,
@@ -991,7 +1000,7 @@ class MainActivity : Activity() {
     private fun dtcDescription(code: String): String {
         val description = when (code) {
             "P0100" -> "خلل في دائرة قياس تدفق الهواء"
-            "P0047" -> "دائرة تبادل هواء الضغط منخفضة أو خلل في مشغل صمام التوربو"
+            "P0047" -> "جهد منخفض بدائرة التحكم بضغط الشحن (يرتبط غالبًا بمحركات مزودة بشاحن)"
             "P0105" -> "خلل في دائرة حساس ضغط مجمع السحب"
             "P0106" -> "قراءة ضغط مجمع السحب خارج النطاق المتوقع"
             "P0107" -> "جهد منخفض في دائرة حساس ضغط مجمع السحب"
@@ -1056,6 +1065,26 @@ class MainActivity : Activity() {
             showResult(
                 "إطار التجميد • Frame 00",
                 "$details\n\nقد لا تدعم السيارة أو محول ELM327 كل عناصر الإطار."
+            )
+        }
+    }
+
+    private fun readMonitorTests() {
+        runOperation("قراءة نتائج المراقبة", { command("06", 1500) }) { raw ->
+            val cleaned = raw.lines()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && !it.equals("06", ignoreCase = true) }
+                .distinct()
+                .joinToString("\n")
+            showResult(
+                "نتائج مراقبة الانبعاثات • Mode 06",
+                if (cleaned.isBlank()) {
+                    "لم تُرجع وحدة المحرك نتائج مدعومة."
+                } else {
+                    "استجابة المحول:\n$cleaned\n\n" +
+                        "هذه الاستجابة الخام؛ يختلف تعريف واختبار كل Monitor حسب السيارة. " +
+                        "لم تُرسل أوامر تحكم إلى وحدة المحرك."
+                }
             )
         }
     }
