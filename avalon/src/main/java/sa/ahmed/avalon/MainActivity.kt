@@ -205,7 +205,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(11), 0, dp(8), 0)
             addView(text("OBD2 Ahmad", 19f, white, true))
-            addView(text("TOYOTA AVALON  •  2015", 10f, muted, true))
+            addView(text("TOYOTA AVALON  •  2015  •  V9", 10f, muted, true))
         }
         addView(titleColumn, LinearLayout.LayoutParams(0, -2, 1f))
 
