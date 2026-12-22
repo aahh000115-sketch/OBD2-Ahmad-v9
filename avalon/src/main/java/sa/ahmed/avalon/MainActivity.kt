@@ -551,10 +551,8 @@ class MainActivity : Activity() {
         }
     }
 
-    override fun onPause() {
-        if (gpsTracking) stopGpsTracking()
-        super.onPause()
-    }
+    // Keep GPS tracking active while a diagnostic operation runs.
+    // The user can stop it explicitly with the same GPS button.
 
     private fun loadPairedDevices() {
         if (!hasBluetoothPermission()) return
@@ -670,14 +668,18 @@ class MainActivity : Activity() {
 
     @Synchronized
     @Throws(IOException::class, InterruptedException::class)
-    private fun command(cmd: String): String {
+    private fun command(cmd: String): String = command(cmd, 3000)
+
+    @Synchronized
+    @Throws(IOException::class, InterruptedException::class)
+    private fun command(cmd: String, timeoutMs: Int): String {
         val out = output ?: throw IOException("غير متصل")
         val inp = input ?: throw IOException("غير متصل")
         out.write((cmd + "\r").toByteArray(Charsets.US_ASCII))
         out.flush()
 
         val response = StringBuilder()
-        val deadline = System.currentTimeMillis() + 3000
+        val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
             while (inp.available() > 0) {
                 val value = inp.read()
@@ -752,26 +754,33 @@ class MainActivity : Activity() {
     }
 
     private fun readLiveValues(): LiveValues {
-        val rpm = pidBytes(command("010C"), 0x0C, 2)
+        val rpm = pidBytes(fastCommand("010C"), 0x0C, 2)
             ?.let { ((it[0] * 256 + it[1]) / 4).toString() } ?: "غير متاح"
-        val speed = pidBytes(command("010D"), 0x0D, 1)
+        val speed = pidBytes(fastCommand("010D"), 0x0D, 1)
             ?.firstOrNull()?.toString() ?: "غير متاح"
-        val coolant = pidBytes(command("0105"), 0x05, 1)
+        val coolant = pidBytes(fastCommand("0105"), 0x05, 1)
             ?.firstOrNull()?.minus(40)?.toString() ?: "غير متاح"
-        val load = pidBytes(command("0104"), 0x04, 1)
+        val load = pidBytes(fastCommand("0104"), 0x04, 1)
             ?.firstOrNull()?.let { "%d".format(Locale.US, it * 100 / 255) } ?: "غير متاح"
-        val throttle = pidBytes(command("0111"), 0x11, 1)
+        val throttle = pidBytes(fastCommand("0111"), 0x11, 1)
             ?.firstOrNull()?.let { "%d".format(Locale.US, it * 100 / 255) } ?: "غير متاح"
-        val fuelPressure = pidBytes(command("010A"), 0x0A, 1)
+        val fuelPressure = pidBytes(fastCommand("010A"), 0x0A, 1)
             ?.firstOrNull()?.let { (it * 3).toString() } ?: "غير متاح"
-        val intakeTemp = pidBytes(command("010F"), 0x0F, 1)
+        val intakeTemp = pidBytes(fastCommand("010F"), 0x0F, 1)
             ?.firstOrNull()?.minus(40)?.toString() ?: "غير متاح"
-        val battery = pidBytes(command("0142"), 0x42, 2)
+        val battery = pidBytes(fastCommand("0142"), 0x42, 2)
             ?.let { "%.2f".format(Locale.US, (it[0] * 256 + it[1]) / 1000.0) }
         val voltage = battery ?: Regex("""\d+(?:\.\d+)?""")
-            .find(command("ATRV"))?.value ?: "غير متاح"
+            .find(fastCommand("ATRV"))?.value ?: "غير متاح"
         return LiveValues(rpm, speed, coolant, load, throttle, voltage, fuelPressure, intakeTemp)
     }
+
+    private fun fastCommand(cmd: String): String =
+        try {
+            command(cmd, 700)
+        } catch (_: Exception) {
+            "NO DATA"
+        }
 
     private fun renderLiveValues(values: LiveValues) {
         metricViews["rpm"]?.text = values.rpm
@@ -916,7 +925,7 @@ class MainActivity : Activity() {
     }
 
     private fun readDtcMode(mode: String, positiveResponse: String, title: String) {
-        runOperation("قراءة $title", { command(mode) }) { raw ->
+        runOperation("قراءة $title", { command(mode, 1500) }) { raw ->
             val codes = decodeDtc(raw, positiveResponse)
             val detail = when {
                 codes == null -> "الاستجابة:\n$raw"
@@ -930,12 +939,40 @@ class MainActivity : Activity() {
     }
 
     private fun decodeDtc(raw: String, responseCode: String): List<String>? {
+        val codes = linkedSetOf<String>()
+
+        raw.lines()
+            .map { it.trim().uppercase().replace(">", "").trim() }
+            .filter { line ->
+                line.replace(" ", "").startsWith(responseCode)
+            }
+            .forEach { line ->
+                val compactLine = line.replace(Regex("[^0-9A-F]"), "")
+                var payload = compactLine
+                if (payload.startsWith(responseCode)) payload = payload.removePrefix(responseCode)
+                var index = 0
+                while (index + 4 <= payload.length) {
+                    val first = payload.substring(index, index + 2).toIntOrNull(16) ?: break
+                    val second = payload.substring(index + 2, index + 4).toIntOrNull(16) ?: break
+                    index += 4
+                    if (first != 0 || second != 0) {
+                        val family = charArrayOf('P', 'C', 'B', 'U')[(first shr 6) and 0x03]
+                        val digit = (first shr 4) and 0x03
+                        codes.add(
+                            "$family$digit${(first and 0x0F).toString(16).uppercase()}" +
+                                second.toString(16).uppercase().padStart(2, '0')
+                        )
+                    }
+                }
+            }
+
+        if (codes.isNotEmpty()) return codes.toList()
+
         val compact = raw.uppercase().replace(Regex("[^0-9A-F]"), "")
         val start = compact.indexOf(responseCode)
         if (start < 0) return null
         val data = compact.substring(start + responseCode.length)
         val families = charArrayOf('P', 'C', 'B', 'U')
-        val codes = mutableListOf<String>()
         var index = 0
         while (index + 4 <= data.length) {
             val first = data.substring(index, index + 2).toIntOrNull(16) ?: break
@@ -948,17 +985,33 @@ class MainActivity : Activity() {
                 second.toString(16).uppercase().padStart(2, '0')
             codes.add(code)
         }
-        return codes
+        return codes.toList()
     }
 
     private fun dtcDescription(code: String): String {
         val description = when (code) {
             "P0100" -> "خلل في دائرة قياس تدفق الهواء"
+            "P0047" -> "دائرة تبادل هواء الضغط منخفضة أو خلل في مشغل صمام التوربو"
+            "P0105" -> "خلل في دائرة حساس ضغط مجمع السحب"
+            "P0106" -> "قراءة ضغط مجمع السحب خارج النطاق المتوقع"
+            "P0107" -> "جهد منخفض في دائرة حساس ضغط مجمع السحب"
+            "P0108" -> "جهد مرتفع في دائرة حساس ضغط مجمع السحب"
+            "P0110" -> "خلل في دائرة حساس حرارة هواء السحب"
+            "P0113" -> "جهد مرتفع غير طبيعي في حساس حرارة هواء السحب"
             "P0115" -> "خلل في دائرة حساس حرارة سائل التبريد"
+            "P0116" -> "نطاق أداء حساس حرارة سائل التبريد غير صحيح"
+            "P0117" -> "جهد منخفض في حساس حرارة سائل التبريد"
+            "P0118" -> "جهد مرتفع في حساس حرارة سائل التبريد"
             "P0120" -> "خلل في دائرة حساس موضع الخانق"
+            "P0128" -> "حرارة سائل التبريد أقل من درجة التحكّم؛ افحص الثرموستات"
             "P0130" -> "خلل في دائرة حساس الأكسجين"
+            "P0133" -> "استجابة بطيئة لحساس الأكسجين في البنك 1"
+            "P0135" -> "خلل في التسخين الخاص بحساس الأكسجين للبنك 1"
+            "P0141" -> "خلل في تسخين حساس الأكسجين للبنك 1 الحساس الثاني"
             "P0171" -> "خليط الوقود والهواء فقير في البنك 1"
             "P0172" -> "خليط الوقود والهواء غني في البنك 1"
+            "P0174" -> "خليط الوقود والهواء فقير في البنك 2"
+            "P0221" -> "خلل في نطاق أو أداء حساس الخانق"
             "P0300" -> "اكتشاف اختلال احتراق عشوائي أو متعدد"
             "P0301" -> "اختلال احتراق في الأسطوانة 1"
             "P0302" -> "اختلال احتراق في الأسطوانة 2"
@@ -973,6 +1026,10 @@ class MainActivity : Activity() {
             "P0442" -> "تسرّب صغير في نظام أبخرة الوقود"
             "P0455" -> "تسرّب كبير في نظام أبخرة الوقود"
             "P0500" -> "خلل في إشارة حساس سرعة السيارة"
+            "P0504" -> "خلل في توصيل مفتاح فرامل القدمين"
+            "P0606" -> "خلل داخلي في وحدة ECM/PCM"
+            "P0617" -> "جهد بدء التشغيل مرتفع جدًا؛ افحص دائرة المفتاح/الاستارت"
+            "P0657" -> "خلل في مصدر الجهد المرجعي للوحدة"
             "P0700" -> "وحدة ناقل الحركة تطلب فحصًا؛ يلزم جهاز يدعم TCM لقراءة التفاصيل"
             else -> null
         }
@@ -981,13 +1038,13 @@ class MainActivity : Activity() {
 
     private fun readFreezeFrame() {
         runOperation("قراءة إطار التجميد", {
-            val rpm = framePidBytes(command("020C00"), 0x0C, 2)
+            val rpm = framePidBytes(command("020C00", 900), 0x0C, 2)
                 ?.let { ((it[0] * 256 + it[1]) / 4).toString() } ?: "غير متاح"
-            val speed = framePidBytes(command("020D00"), 0x0D, 1)
+            val speed = framePidBytes(command("020D00", 900), 0x0D, 1)
                 ?.firstOrNull()?.toString() ?: "غير متاح"
-            val coolant = framePidBytes(command("020500"), 0x05, 1)
+            val coolant = framePidBytes(command("020500", 900), 0x05, 1)
                 ?.firstOrNull()?.minus(40)?.toString() ?: "غير متاح"
-            val intake = framePidBytes(command("020F00"), 0x0F, 1)
+            val intake = framePidBytes(command("020F00", 900), 0x0F, 1)
                 ?.firstOrNull()?.minus(40)?.toString() ?: "غير متاح"
             listOf(
                 "RPM عند تسجيل العطل: $rpm",
