@@ -8,12 +8,14 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothSocket
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
@@ -63,7 +65,6 @@ class MainActivity : Activity() {
     private var pairedDevices: List<BluetoothDevice> = emptyList()
 
     private lateinit var status: TextView
-    private lateinit var result: TextView
     private lateinit var deviceSpinner: Spinner
     private lateinit var refreshButton: Button
     private lateinit var connectButton: Button
@@ -74,6 +75,10 @@ class MainActivity : Activity() {
     private lateinit var gpsSpeedDisplay: TextView
     private lateinit var dashboardGrid: LinearLayout
     private lateinit var speedChart: SpeedChart
+    private lateinit var screenHost: FrameLayout
+    private val screenPages = mutableListOf<View>()
+    private val navButtons = mutableListOf<TextView>()
+    private val resultViews = mutableListOf<TextView>()
     private val operationButtons = mutableListOf<Button>()
     private val metricViews = mutableMapOf<String, TextView>()
     private val metricTiles = mutableMapOf<String, View>()
@@ -85,15 +90,18 @@ class MainActivity : Activity() {
     @Volatile private var gpsTracking = false
     @Volatile private var gpsSpeedKph: Float? = null
 
-    private val backgroundColor = Color.rgb(8, 15, 32)
-    private val panelColor = Color.rgb(17, 28, 53)
-    private val blue = Color.rgb(42, 91, 220)
-    private val mint = Color.rgb(74, 220, 184)
-    private val muted = Color.rgb(157, 174, 204)
-    private val white = Color.WHITE
+    private val backgroundColor = Color.rgb(9, 15, 22)
+    private val panelColor = Color.rgb(18, 28, 39)
+    private val raisedColor = Color.rgb(25, 38, 51)
+    private val blue = Color.rgb(45, 205, 171)
+    private val mint = Color.rgb(78, 231, 190)
+    private val muted = Color.rgb(153, 171, 187)
+    private val white = Color.rgb(241, 247, 250)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.statusBarColor = backgroundColor
+        window.navigationBarColor = backgroundColor
         getSharedPreferences("dashboard", MODE_PRIVATE)
             .getStringSet("metrics", null)
             ?.let {
@@ -127,10 +135,10 @@ class MainActivity : Activity() {
 
     private fun card(): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        setPadding(dp(16), dp(15), dp(16), dp(15))
+        setPadding(dp(17), dp(16), dp(17), dp(16))
         background = rounded(panelColor)
         layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
-            bottomMargin = dp(12)
+            bottomMargin = dp(14)
         }
     }
 
@@ -141,76 +149,112 @@ class MainActivity : Activity() {
     ) = Button(this).apply {
         text = label
         isAllCaps = false
-        textSize = 14f
-        setTextColor(white)
-        background = rounded(if (primary) blue else Color.rgb(35, 48, 76), 12)
+        textSize = 13f
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        setTextColor(if (primary) Color.rgb(7, 31, 27) else white)
+        background = RippleDrawable(
+            ColorStateList.valueOf(Color.argb(36, 255, 255, 255)),
+            rounded(if (primary) blue else raisedColor, 14),
+            null
+        )
         stateListAnimator = null
-        setPadding(dp(12), dp(4), dp(12), dp(4))
-        layoutParams = LinearLayout.LayoutParams(-1, dp(48)).apply {
+        setPadding(dp(14), dp(4), dp(14), dp(4))
+        layoutParams = LinearLayout.LayoutParams(-1, dp(50)).apply {
             topMargin = dp(7)
         }
         setOnClickListener { action() }
     }
 
     private fun buildUi() {
-        val page = LinearLayout(this).apply {
+        val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_RTL
-            setPadding(dp(18), dp(24), dp(18), dp(18))
+            setPadding(dp(16), dp(12), dp(16), dp(10))
             setBackgroundColor(backgroundColor)
         }
-        val scroll = ScrollView(this).apply {
-            setBackgroundColor(backgroundColor)
-            isFillViewport = true
-            addView(page)
-        }
+        root.addView(buildHeader())
 
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutDirection = View.LAYOUT_DIRECTION_RTL
-            setPadding(0, 0, 0, dp(14))
+        screenHost = FrameLayout(this)
+        root.addView(screenHost, LinearLayout.LayoutParams(-1, 0, 1f))
+        screenPages.addAll(
+            listOf(
+                buildDashboardPage(),
+                buildDiagnosticsPage(),
+                buildConnectionPage()
+            )
+        )
+        root.addView(buildBottomNavigation())
+        setContentView(root)
+        showScreen(0)
+        updateControls()
+    }
+
+    private fun buildHeader(): View = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        layoutDirection = View.LAYOUT_DIRECTION_RTL
+        setPadding(dp(2), dp(4), dp(2), dp(12))
+
+        val appMark = text("A", 18f, Color.rgb(7, 31, 27), true).apply {
+            gravity = Gravity.CENTER
+            background = rounded(mint, 15)
         }
-        val titleColumn = LinearLayout(this).apply {
+        addView(appMark, LinearLayout.LayoutParams(dp(46), dp(46)))
+
+        val titleColumn = LinearLayout(this@MainActivity).apply {
             orientation = LinearLayout.VERTICAL
+            setPadding(dp(11), 0, dp(8), 0)
+            addView(text("OBD2 Ahmad", 19f, white, true))
+            addView(text("TOYOTA AVALON  •  2015", 10f, muted, true))
         }
-        titleColumn.addView(text("OBD2 Ahmad", 24f, white, true))
-        titleColumn.addView(text("تشخيص المحرك وقراءات القيادة", 13f, muted))
-        header.addView(titleColumn, LinearLayout.LayoutParams(0, -2, 1f))
-        header.addView(text("AVALON", 12f, Color.rgb(112, 157, 255), true))
-        page.addView(header)
+        addView(titleColumn, LinearLayout.LayoutParams(0, -2, 1f))
 
-        val vehicle = card()
-        vehicle.addView(text("TOYOTA  AVALON  2015", 17f, white, true))
-        vehicle.addView(text("2GR-FE  •  3.5L V6", 13f, muted))
-        status = text("● غير متصل", 14f, Color.rgb(255, 190, 90), true).apply {
-            setPadding(0, dp(11), 0, 0)
+        status = text("غير متصل", 10f, Color.rgb(255, 193, 103), true).apply {
+            gravity = Gravity.CENTER
+            background = rounded(Color.rgb(52, 43, 29), 18)
+            setPadding(dp(11), dp(8), dp(11), dp(8))
         }
-        vehicle.addView(status)
-        page.addView(vehicle)
+        addView(status)
+    }
 
-        val connection = card()
-        connection.addView(text("الاتصال بالمحول", 17f, white, true))
-        connection.addView(text("Bluetooth Classic • ELM327 SPP", 12f, muted))
-        deviceSpinner = Spinner(this)
-        connection.addView(deviceSpinner)
-        refreshButton = actionButton("تحديث الأجهزة المقترنة") { loadPairedDevices() }
-        connectButton = actionButton("اتصال بالمحول", true) { connectSelected() }
-        disconnectButton = actionButton("قطع الاتصال") { disconnect() }
-        connection.addView(refreshButton)
-        connection.addView(connectButton)
-        connection.addView(disconnectButton)
-        page.addView(connection)
+    private fun pageColumn() = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        layoutDirection = View.LAYOUT_DIRECTION_RTL
+        setPadding(0, dp(4), 0, dp(14))
+    }
 
-        val dashboard = card()
-        dashboard.addView(text("البيانات الحية", 17f, white, true))
-        dashboard.addView(text("قراءات المحرك تُحدّث عند الطلب؛ سرعة GPS مستقلة", 12f, muted))
-        gpsSpeedDisplay = text("سرعة GPS: — كم/س", 19f, mint, true).apply {
-            setPadding(0, dp(9), 0, dp(5))
+    private fun scrollPage(content: View) = ScrollView(this).apply {
+        clipToPadding = false
+        isFillViewport = false
+        addView(content)
+    }
+
+    private fun buildDashboardPage(): View {
+        val page = pageColumn()
+
+        val speedCard = card().apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(Color.rgb(21, 54, 60), Color.rgb(19, 34, 47))
+            ).apply { cornerRadius = dp(24).toFloat() }
         }
-        dashboard.addView(gpsSpeedDisplay)
-        gpsButton = actionButton("بدء عداد سرعة GPS") { toggleGpsTracking() }
-        dashboard.addView(gpsButton)
+        speedCard.addView(text("عداد السرعة GPS", 13f, muted, true))
+        gpsSpeedDisplay = text("—", 42f, mint, true).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, dp(5), 0, 0)
+        }
+        speedCard.addView(gpsSpeedDisplay)
+        speedCard.addView(text("كم/س  •  قراءة مستقلة عن المحول", 11f, muted).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, dp(5))
+        })
+        gpsButton = actionButton("بدء عداد GPS") { toggleGpsTracking() }
+        speedCard.addView(gpsButton)
+        page.addView(speedCard)
+
+        val liveCard = card()
+        liveCard.addView(text("البيانات الحية", 16f, white, true))
+        liveCard.addView(text("قراءات المحرك المتاحة من محول OBD-II", 11f, muted))
         dashboardGrid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         metric("rpm", "سرعة المحرك", "RPM")
         metric("speed", "سرعة السيارة", "كم/س")
@@ -223,77 +267,214 @@ class MainActivity : Activity() {
         metric("maf", "تدفق الهواء MAF", "g/s")
         metric("gpsSpeed", "سرعة GPS", "كم/س")
         renderDashboard()
-        dashboard.addView(dashboardGrid)
-        dashboard.addView(actionButton("تخصيص العدادات") { customizeDashboard() })
+        liveCard.addView(dashboardGrid)
+        liveCard.addView(actionButton("تخصيص العدادات") { customizeDashboard() })
+        page.addView(liveCard)
+
+        val chartCard = card()
+        chartCard.addView(text("اتجاه السرعة", 15f, white, true))
+        chartCard.addView(text("آخر 30 قراءة", 11f, muted))
         speedChart = SpeedChart()
-        dashboard.addView(text("اتجاه السرعة • آخر 30 قراءة", 12f, muted).apply {
-            setPadding(0, dp(10), 0, dp(4))
-        })
-        dashboard.addView(speedChart, LinearLayout.LayoutParams(-1, dp(120)))
+        chartCard.addView(speedChart, LinearLayout.LayoutParams(-1, dp(130)))
+        page.addView(chartCard)
+
+        val actions = card()
+        actions.addView(text("إجراءات سريعة", 15f, white, true))
         val liveButton = actionButton("تحديث البيانات الحية", true) { readLive() }
         operationButtons.add(liveButton)
-        dashboard.addView(liveButton)
+        actions.addView(liveButton)
         loggingButton = actionButton("بدء تسجيل البيانات") { toggleLogging() }
-        dashboard.addView(loggingButton)
+        actions.addView(loggingButton)
         exportButton = actionButton("تصدير سجل CSV") { exportLog() }
-        dashboard.addView(exportButton)
-        page.addView(dashboard)
+        actions.addView(exportButton)
+        page.addView(actions)
+        page.addView(resultPanel())
 
-        val diagnostics = card()
-        diagnostics.addView(text("تشخيص المحرك", 17f, white, true))
-        diagnostics.addView(text("قراءات OBD-II القياسية المدعومة عبر ELM327", 12f, muted))
-        addOperationButton(diagnostics, "قراءة أكواد الأعطال", true) { readCodes() }
-        addOperationButton(diagnostics, "الأكواد المعلّقة (Mode 07)") { readDtcMode("07", "47", "الأكواد المعلّقة") }
-        addOperationButton(diagnostics, "الأكواد الدائمة (Mode 0A)") { readDtcMode("0A", "4A", "الأكواد الدائمة") }
-        addOperationButton(diagnostics, "إطار التجميد") { readFreezeFrame() }
-        addOperationButton(diagnostics, "نتائج مراقبة الانبعاثات (Mode 06)") { readMonitorTests() }
-        addOperationButton(diagnostics, "فحص جاهزية الانبعاثات") { readReadiness() }
-        addOperationButton(diagnostics, "قراءة رقم الهيكل VIN") { readVin() }
-        addOperationButton(diagnostics, "مسح أكواد المحرك") { confirmClear() }
-        page.addView(diagnostics)
+        return scrollPage(page)
+    }
+
+    private fun buildDiagnosticsPage(): View {
+        val page = pageColumn()
+        val intro = card()
+        intro.addView(text("مركز الفحص", 20f, white, true))
+        intro.addView(text("تشخيص OBD-II القياسي عبر ELM327", 12f, muted))
+        page.addView(intro)
+
+        val dtcCard = card()
+        dtcCard.addView(text("الأكواد والأعطال", 15f, white, true))
+        addOperationButton(dtcCard, "فحص الأكواد المخزنة", true) { readCodes() }
+        addOperationPair(
+            dtcCard,
+            "الأكواد المعلّقة",
+            { readDtcMode("07", "47", "الأكواد المعلّقة") },
+            "الأكواد الدائمة",
+            { readDtcMode("0A", "4A", "الأكواد الدائمة") }
+        )
+        addOperationButton(dtcCard, "مسح أكواد المحرك", false) { confirmClear() }
+        page.addView(dtcCard)
+
+        val testsCard = card()
+        testsCard.addView(text("الفحوصات والمعلومات", 15f, white, true))
+        addOperationPair(
+            testsCard,
+            "إطار التجميد",
+            { readFreezeFrame() },
+            "مراقبة الانبعاثات",
+            { readMonitorTests() }
+        )
+        addOperationPair(
+            testsCard,
+            "جاهزية الانبعاثات",
+            { readReadiness() },
+            "رقم الهيكل VIN",
+            { readVin() }
+        )
+        page.addView(testsCard)
 
         val systems = card()
-        systems.addView(text("تغطية الأنظمة", 17f, white, true))
+        systems.addView(text("تغطية الأنظمة", 15f, white, true))
         systems.addView(text(
-            "التغطية هنا محدودة بما يتيحه محول ELM327 وأوامر OBD-II القياسية.",
-            12f,
+            "التغطية محدودة بما يدعمه المحول وأوامر OBD-II القياسية.",
+            11f,
             muted
         ))
-        systemRow(systems, "ECM • المحرك والانبعاثات", "OBD-II قياسي", mint)
+        systemRow(systems, "ECM • المحرك والانبعاثات", "مدعوم قياسيًا", mint)
         systemRow(systems, "ECT • ناقل الحركة", "غير متاح عبر هذا المسار", muted)
         systemRow(systems, "ABS / VSC • الفرامل والثبات", "غير مدعوم", muted)
         systemRow(systems, "SRS • الوسائد الهوائية", "غير مدعوم", muted)
         systemRow(systems, "Body / A-C • البودي والمكيف", "غير مدعوم", muted)
         page.addView(systems)
 
-        val outputCard = card()
-        outputCard.addView(text("نتائج الفحص", 17f, white, true))
-        result = text("اتصل بالمحول ثم ابدأ الفحص.", 13f, muted)
-        result.setPadding(0, dp(10), 0, dp(4))
-        outputCard.addView(result)
-        page.addView(outputCard)
+        page.addView(resultPanel())
+        return scrollPage(page)
+    }
+
+    private fun buildConnectionPage(): View {
+        val page = pageColumn()
+        val connection = card()
+        connection.addView(text("الاتصال بالمحول", 20f, white, true))
+        connection.addView(text("Bluetooth Classic  •  ELM327 SPP", 12f, muted))
+        deviceSpinner = Spinner(this).apply {
+            background = rounded(raisedColor, 13)
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+        }
+        connection.addView(deviceSpinner, LinearLayout.LayoutParams(-1, dp(54)).apply {
+            topMargin = dp(12)
+        })
+        refreshButton = actionButton("تحديث الأجهزة المقترنة") { loadPairedDevices() }
+        connectButton = actionButton("اتصال بالمحول", true) { connectSelected() }
+        disconnectButton = actionButton("قطع الاتصال") { disconnect() }
+        connection.addView(refreshButton)
+        connection.addView(connectButton)
+        connection.addView(disconnectButton)
+        page.addView(connection)
+
+        val vehicle = card()
+        vehicle.addView(text("المركبة", 15f, white, true))
+        vehicle.addView(text("Toyota Avalon 2015", 13f, mint, true))
+        vehicle.addView(text("2GR-FE  •  3.5L V6", 12f, muted))
+        page.addView(vehicle)
+        page.addView(resultPanel())
 
         page.addView(text(
-            "الفحص القياسي لا يغطي كل وحدات تويوتا. لا تمسح الأكواد قبل تسجيلها ومعالجة سبب العطل.",
+            "الفحص القياسي لا يغطي كل وحدات تويوتا. احفظ الأكواد قبل مسحها، فالمسح لا يعالج سبب العطل.",
             11f,
             muted
         ).apply {
             gravity = Gravity.CENTER
-            setPadding(dp(4), dp(5), dp(4), dp(5))
+            setPadding(dp(6), dp(4), dp(6), dp(12))
         })
-        page.addView(text("الإصدار 7.0  •  OBD2 Ahmad", 10f, muted).apply {
-            gravity = Gravity.CENTER
-            setPadding(0, dp(6), 0, 0)
-        })
-        setContentView(scroll)
-        updateControls()
+        return scrollPage(page)
+    }
+
+    private fun resultPanel(): View {
+        val panel = card()
+        panel.addView(text("آخر نتيجة", 14f, white, true))
+        val output = text("اتصل بالمحول ثم ابدأ الفحص.", 12f, muted).apply {
+            setPadding(0, dp(8), 0, dp(2))
+        }
+        resultViews.add(output)
+        panel.addView(output)
+        return panel
+    }
+
+    private fun buildBottomNavigation(): View = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        layoutDirection = View.LAYOUT_DIRECTION_RTL
+        gravity = Gravity.CENTER
+        background = rounded(panelColor, 19)
+        setPadding(dp(5), dp(5), dp(5), dp(5))
+        val items = listOf(
+            Triple("⌂", "الرئيسية", 0),
+            Triple("◉", "الفحص", 1),
+            Triple("↔", "الاتصال", 2)
+        )
+        items.forEach { (icon, label, index) ->
+            val item = text("$icon\n$label", 10f, muted, true).apply {
+                gravity = Gravity.CENTER
+                isSingleLine = false
+                contentDescription = label
+                background = rounded(Color.TRANSPARENT, 15)
+                setOnClickListener { showScreen(index) }
+            }
+            navButtons.add(item)
+            addView(item, LinearLayout.LayoutParams(0, dp(56), 1f).apply {
+                marginStart = dp(3)
+                marginEnd = dp(3)
+            })
+        }
+        layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
+            topMargin = dp(4)
+        }
+    }
+
+    private fun showScreen(index: Int) {
+        if (index !in screenPages.indices) return
+        screenHost.removeAllViews()
+        screenHost.addView(
+            screenPages[index],
+            FrameLayout.LayoutParams(-1, -1)
+        )
+        navButtons.forEachIndexed { buttonIndex, button ->
+            val active = buttonIndex == index
+            button.setTextColor(if (active) mint else muted)
+            button.background = rounded(
+                if (active) Color.rgb(28, 52, 58) else Color.TRANSPARENT,
+                15
+            )
+        }
+    }
+
+    private fun addOperationPair(
+        parent: LinearLayout,
+        firstLabel: String,
+        firstAction: () -> Unit,
+        secondLabel: String,
+        secondAction: () -> Unit
+    ) {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+        listOf(firstLabel to firstAction, secondLabel to secondAction)
+            .forEachIndexed { index, (label, action) ->
+                val button = actionButton(label, false, action).also {
+                    operationButtons.add(it)
+                    it.layoutParams = LinearLayout.LayoutParams(0, dp(50), 1f).apply {
+                        topMargin = dp(7)
+                        if (index == 0) marginEnd = dp(5) else marginStart = dp(5)
+                    }
+                }
+                row.addView(button)
+            }
+        parent.addView(row)
     }
 
     private fun metric(key: String, title: String, unit: String): LinearLayout {
         val tile = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(11), dp(12), dp(9))
-            background = rounded(Color.rgb(25, 39, 67), 13)
+            setPadding(dp(13), dp(12), dp(13), dp(10))
+            background = rounded(raisedColor, 16)
         }
         tile.addView(text(title, 11f, muted))
         val value = text("—", 22f, mint, true).apply { tag = title }
@@ -507,7 +688,7 @@ class MainActivity : Activity() {
                     val speed = (location.speed * 3.6f).coerceAtLeast(0f)
                     gpsSpeedKph = speed
                     metricViews["gpsSpeed"]?.text = "%.1f".format(Locale.getDefault(), speed)
-                    gpsSpeedDisplay.text = "سرعة GPS: %.1f كم/س".format(Locale.getDefault(), speed)
+                    gpsSpeedDisplay.text = "%.1f".format(Locale.getDefault(), speed)
                     addSpeedSample(speed)
                 }
 
@@ -516,7 +697,8 @@ class MainActivity : Activity() {
                 override fun onProviderEnabled(provider: String) = Unit
                 override fun onProviderDisabled(provider: String) {
                     runOnUiThread {
-                        gpsSpeedDisplay.text = "GPS متوقف"
+                        gpsSpeedDisplay.text = gpsSpeedKph
+                            ?.let { "%.1f".format(Locale.getDefault(), it) } ?: "—"
                     }
                 }
             }
@@ -548,9 +730,8 @@ class MainActivity : Activity() {
             locationManager = null
             gpsTracking = false
             gpsButton.text = "بدء عداد سرعة GPS"
-            gpsSpeedDisplay.text = gpsSpeedKph?.let {
-                "سرعة GPS: %.1f كم/س • متوقف".format(Locale.getDefault(), it)
-            } ?: "سرعة GPS: — كم/س"
+            gpsSpeedDisplay.text = gpsSpeedKph
+                ?.let { "%.1f".format(Locale.getDefault(), it) } ?: "—"
         }
     }
 
@@ -856,7 +1037,8 @@ class MainActivity : Activity() {
                     synchronized(logLock) { logRows.add(csvRow) }
                     runOnUiThread {
                         renderLiveValues(values)
-                        result.text = "تسجيل حي • $timestamp\n\n${liveSummary(values)}"
+                        val content = "تسجيل حي • $timestamp\n\n${liveSummary(values)}"
+                        resultViews.forEach { it.text = content }
                         exportButton.isEnabled = true
                         exportButton.alpha = 1f
                     }
@@ -1173,12 +1355,19 @@ class MainActivity : Activity() {
     }
 
     private fun showResult(title: String, detail: String) {
-        result.text = "$title • ${timeNow()}\n\n$detail"
+        val content = "$title • ${timeNow()}\n\n$detail"
+        resultViews.forEach { it.text = content }
     }
 
     private fun setStatus(message: String, color: Int) {
         status.text = message
         status.setTextColor(color)
+        val backgroundColor = when {
+            color == mint -> Color.rgb(24, 57, 48)
+            Color.red(color) > 200 && Color.green(color) < 170 -> Color.rgb(61, 35, 38)
+            else -> Color.rgb(55, 47, 33)
+        }
+        status.background = rounded(backgroundColor, 18)
     }
 
     private fun timeNow() =
