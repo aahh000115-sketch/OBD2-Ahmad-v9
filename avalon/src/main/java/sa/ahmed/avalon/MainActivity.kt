@@ -6,10 +6,17 @@ import android.app.AlertDialog
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothSocket
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
 import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
@@ -26,17 +33,27 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
+    companion object {
+        private const val REQUEST_SAVE_CSV = 44
+    }
+
     private data class LiveValues(
         val rpm: String,
         val speed: String,
         val coolant: String,
         val load: String,
         val throttle: String,
-        val voltage: String
+        val voltage: String,
+        val fuelPressure: String,
+        val intakeTemp: String
     )
 
     private val spp = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
     private val busy = AtomicBoolean(false)
+    private val logging = AtomicBoolean(false)
+    private val logLock = Any()
+    private val logRows = mutableListOf<String>()
+    private val speedHistory = ArrayDeque<Float>()
     @Volatile private var socket: BluetoothSocket? = null
     @Volatile private var input: InputStream? = null
     @Volatile private var output: OutputStream? = null
@@ -49,8 +66,22 @@ class MainActivity : Activity() {
     private lateinit var refreshButton: Button
     private lateinit var connectButton: Button
     private lateinit var disconnectButton: Button
+    private lateinit var loggingButton: Button
+    private lateinit var exportButton: Button
+    private lateinit var gpsButton: Button
+    private lateinit var gpsSpeedDisplay: TextView
+    private lateinit var dashboardGrid: LinearLayout
+    private lateinit var speedChart: SpeedChart
     private val operationButtons = mutableListOf<Button>()
     private val metricViews = mutableMapOf<String, TextView>()
+    private val metricTiles = mutableMapOf<String, View>()
+    private val selectedMetrics = linkedSetOf(
+        "rpm", "speed", "coolant", "fuelPressure", "intakeTemp", "voltage"
+    )
+    private var locationManager: LocationManager? = null
+    private var gpsListener: LocationListener? = null
+    @Volatile private var gpsTracking = false
+    @Volatile private var gpsSpeedKph: Float? = null
 
     private val backgroundColor = Color.rgb(8, 15, 32)
     private val panelColor = Color.rgb(17, 28, 53)
@@ -61,6 +92,12 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        getSharedPreferences("dashboard", MODE_PRIVATE)
+            .getStringSet("metrics", null)
+            ?.let {
+                selectedMetrics.clear()
+                selectedMetrics.addAll(it)
+            }
         buildUi()
         loadPairedDevices()
     }
@@ -135,8 +172,8 @@ class MainActivity : Activity() {
         val titleColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
-        titleColumn.addView(text("أحمد صغير فحص", 24f, white, true))
-        titleColumn.addView(text("منصة تشخيص أفالون 2015", 13f, muted))
+        titleColumn.addView(text("OBD2 Ahmad", 24f, white, true))
+        titleColumn.addView(text("تشخيص المحرك وقراءات القيادة", 13f, muted))
         header.addView(titleColumn, LinearLayout.LayoutParams(0, -2, 1f))
         header.addView(text("AVALON", 12f, Color.rgb(112, 157, 255), true))
         page.addView(header)
@@ -165,28 +202,47 @@ class MainActivity : Activity() {
 
         val dashboard = card()
         dashboard.addView(text("البيانات الحية", 17f, white, true))
-        dashboard.addView(text("تُحدّث عند الطلب من وحدة المحرك", 12f, muted))
-        dashboard.addView(metricRow(
-            metric("rpm", "سرعة المحرك", "RPM"),
-            metric("speed", "سرعة السيارة", "كم/س")
-        ))
-        dashboard.addView(metricRow(
-            metric("coolant", "حرارة المحرك", "°C"),
-            metric("load", "حمل المحرك", "%")
-        ))
-        dashboard.addView(metricRow(
-            metric("throttle", "فتحة الخانق", "%"),
-            metric("voltage", "جهد المحول", "V")
-        ))
+        dashboard.addView(text("قراءات المحرك تُحدّث عند الطلب؛ سرعة GPS مستقلة", 12f, muted))
+        gpsSpeedDisplay = text("سرعة GPS: — كم/س", 19f, mint, true).apply {
+            setPadding(0, dp(9), 0, dp(5))
+        }
+        dashboard.addView(gpsSpeedDisplay)
+        gpsButton = actionButton("بدء عداد سرعة GPS") { toggleGpsTracking() }
+        dashboard.addView(gpsButton)
+        dashboardGrid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        metric("rpm", "سرعة المحرك", "RPM")
+        metric("speed", "سرعة السيارة", "كم/س")
+        metric("coolant", "حرارة المحرك", "°C")
+        metric("load", "حمل المحرك", "%")
+        metric("throttle", "فتحة الخانق", "%")
+        metric("voltage", "جهد البطارية", "V")
+        metric("fuelPressure", "ضغط الوقود", "kPa")
+        metric("intakeTemp", "حرارة هواء السحب", "°C")
+        metric("gpsSpeed", "سرعة GPS", "كم/س")
+        renderDashboard()
+        dashboard.addView(dashboardGrid)
+        dashboard.addView(actionButton("تخصيص العدادات") { customizeDashboard() })
+        speedChart = SpeedChart()
+        dashboard.addView(text("اتجاه السرعة • آخر 30 قراءة", 12f, muted).apply {
+            setPadding(0, dp(10), 0, dp(4))
+        })
+        dashboard.addView(speedChart, LinearLayout.LayoutParams(-1, dp(120)))
         val liveButton = actionButton("تحديث البيانات الحية", true) { readLive() }
         operationButtons.add(liveButton)
         dashboard.addView(liveButton)
+        loggingButton = actionButton("بدء تسجيل البيانات") { toggleLogging() }
+        dashboard.addView(loggingButton)
+        exportButton = actionButton("تصدير سجل CSV") { exportLog() }
+        dashboard.addView(exportButton)
         page.addView(dashboard)
 
         val diagnostics = card()
         diagnostics.addView(text("تشخيص المحرك", 17f, white, true))
         diagnostics.addView(text("قراءات OBD-II القياسية المدعومة عبر ELM327", 12f, muted))
         addOperationButton(diagnostics, "قراءة أكواد الأعطال", true) { readCodes() }
+        addOperationButton(diagnostics, "الأكواد المعلّقة (Mode 07)") { readDtcMode("07", "47", "الأكواد المعلّقة") }
+        addOperationButton(diagnostics, "الأكواد الدائمة (Mode 0A)") { readDtcMode("0A", "4A", "الأكواد الدائمة") }
+        addOperationButton(diagnostics, "إطار التجميد") { readFreezeFrame() }
         addOperationButton(diagnostics, "فحص جاهزية الانبعاثات") { readReadiness() }
         addOperationButton(diagnostics, "قراءة رقم الهيكل VIN") { readVin() }
         addOperationButton(diagnostics, "مسح أكواد المحرك") { confirmClear() }
@@ -221,7 +277,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER
             setPadding(dp(4), dp(5), dp(4), dp(5))
         })
-        page.addView(text("الإصدار 3.0  •  Avalon Diagnostic", 10f, muted).apply {
+        page.addView(text("الإصدار 4.0  •  OBD2 Ahmad", 10f, muted).apply {
             gravity = Gravity.CENTER
             setPadding(0, dp(6), 0, 0)
         })
@@ -236,11 +292,112 @@ class MainActivity : Activity() {
             background = rounded(Color.rgb(25, 39, 67), 13)
         }
         tile.addView(text(title, 11f, muted))
-        val value = text("—", 22f, mint, true)
+        val value = text("—", 22f, mint, true).apply { tag = title }
         metricViews[key] = value
         tile.addView(value)
         tile.addView(text(unit, 10f, muted))
+        metricTiles[key] = tile
         return tile
+    }
+
+    private fun renderDashboard() {
+        dashboardGrid.removeAllViews()
+        val visible = selectedMetrics.mapNotNull { metricTiles[it] }
+        visible.chunked(2).forEach { row ->
+            val container = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutDirection = View.LAYOUT_DIRECTION_RTL
+            }
+            row.forEachIndexed { index, tile ->
+                container.addView(tile, LinearLayout.LayoutParams(0, -2, 1f).apply {
+                    if (index == 0) marginEnd = dp(6) else marginStart = dp(6)
+                    topMargin = dp(8)
+                })
+            }
+            if (row.size == 1) {
+                container.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+            }
+            dashboardGrid.addView(container)
+        }
+    }
+
+    @Synchronized
+    private fun addSpeedSample(value: Float) {
+        speedHistory.addLast(value)
+        while (speedHistory.size > 30) speedHistory.removeFirst()
+        if (::speedChart.isInitialized) speedChart.invalidate()
+    }
+
+    private inner class SpeedChart : View(this@MainActivity) {
+        private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(56, 72, 101)
+            strokeWidth = dp(1).toFloat()
+        }
+        private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = mint
+            strokeWidth = dp(3).toFloat()
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = muted
+            textSize = dp(10).toFloat()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val left = dp(32).toFloat()
+            val right = width - dp(8).toFloat()
+            val top = dp(10).toFloat()
+            val bottom = height - dp(18).toFloat()
+            if (right <= left || bottom <= top) return
+
+            for (step in 0..3) {
+                val y = top + (bottom - top) * step / 3f
+                canvas.drawLine(left, y, right, y, gridPaint)
+            }
+
+            val samples = synchronized(this@MainActivity) { speedHistory.toList() }
+            if (samples.isEmpty()) {
+                canvas.drawText("ابدأ قراءة البيانات أو سجل الرحلة لعرض الرسم", left, height / 2f, labelPaint)
+                return
+            }
+
+            val maxSpeed = maxOf(40f, (samples.maxOrNull() ?: 40f) * 1.2f)
+            canvas.drawText("${maxSpeed.toInt()} كم/س", 0f, top + dp(4), labelPaint)
+            val path = Path()
+            samples.forEachIndexed { index, speed ->
+                val x = if (samples.size == 1) right else
+                    left + (right - left) * index / (samples.size - 1).toFloat()
+                val y = bottom - (speed.coerceIn(0f, maxSpeed) / maxSpeed) * (bottom - top)
+                if (index == 0) path.moveTo(x, y) else path.lineTo(x, y)
+            }
+            canvas.drawPath(path, linePaint)
+        }
+    }
+
+    private fun customizeDashboard() {
+        val keys = metricTiles.keys.toList()
+        val labels = keys.map { key -> metricViews[key]?.tag as? String ?: key }.toTypedArray()
+        val staged = selectedMetrics.toMutableSet()
+        val checked = BooleanArray(keys.size) { staged.contains(keys[it]) }
+        AlertDialog.Builder(this)
+            .setTitle("اختر العدادات الظاهرة")
+            .setMultiChoiceItems(labels, checked) { _, index, isChecked ->
+                if (isChecked) staged.add(keys[index]) else staged.remove(keys[index])
+            }
+            .setNegativeButton("إلغاء", null)
+            .setPositiveButton("حفظ") { _, _ ->
+                if (staged.isEmpty()) staged.add("speed")
+                selectedMetrics.clear()
+                selectedMetrics.addAll(staged)
+                getSharedPreferences("dashboard", MODE_PRIVATE).edit()
+                    .putStringSet("metrics", selectedMetrics.toSet())
+                    .apply()
+                renderDashboard()
+            }
+            .show()
     }
 
     private fun metricRow(first: View, second: View) = LinearLayout(this).apply {
@@ -301,7 +458,98 @@ class MainActivity : Activity() {
             } else {
                 setStatus("● صلاحية Bluetooth مرفوضة", Color.rgb(255, 125, 125))
             }
+        } else if (requestCode == 8) {
+            if (grantResults.any { it == PackageManager.PERMISSION_GRANTED } &&
+                checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+            ) {
+                startGpsTracking()
+            } else {
+                showResult("عداد GPS", "يلزم السماح بصلاحية الموقع الدقيق لقياس السرعة.")
+            }
         }
+    }
+
+    private fun toggleGpsTracking() {
+        if (gpsTracking) {
+            stopGpsTracking()
+            return
+        }
+        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(
+                arrayOf(
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION
+                ),
+                8
+            )
+            return
+        }
+        startGpsTracking()
+    }
+
+    private fun startGpsTracking() {
+        try {
+            val manager = getSystemService(LOCATION_SERVICE) as LocationManager
+            if (!manager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+                showResult("عداد GPS", "فعّل خدمات الموقع وGPS من إعدادات الهاتف ثم حاول مجددًا.")
+                return
+            }
+            val listener = object : LocationListener {
+                override fun onLocationChanged(location: Location) {
+                    if (!location.hasSpeed()) return
+                    val speed = (location.speed * 3.6f).coerceAtLeast(0f)
+                    gpsSpeedKph = speed
+                    metricViews["gpsSpeed"]?.text = "%.1f".format(Locale.getDefault(), speed)
+                    gpsSpeedDisplay.text = "سرعة GPS: %.1f كم/س".format(Locale.getDefault(), speed)
+                    addSpeedSample(speed)
+                }
+
+                @Deprecated("Deprecated in Android")
+                override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) = Unit
+                override fun onProviderEnabled(provider: String) = Unit
+                override fun onProviderDisabled(provider: String) {
+                    runOnUiThread {
+                        gpsSpeedDisplay.text = "GPS متوقف"
+                    }
+                }
+            }
+            manager.requestLocationUpdates(
+                LocationManager.GPS_PROVIDER,
+                1000L,
+                0f,
+                listener,
+                mainLooper
+            )
+            locationManager = manager
+            gpsListener = listener
+            gpsTracking = true
+            gpsButton.text = "إيقاف عداد سرعة GPS"
+            showResult("عداد GPS", "بدأ قياس السرعة من GPS. استخدمه بأمان ولا تراقب الشاشة أثناء القيادة.")
+        } catch (_: SecurityException) {
+            showResult("عداد GPS", "تعذر الوصول للموقع. تحقق من صلاحيات التطبيق.")
+        } catch (error: Exception) {
+            showResult("عداد GPS", error.message ?: "تعذر بدء GPS.")
+        }
+    }
+
+    private fun stopGpsTracking() {
+        try {
+            gpsListener?.let { locationManager?.removeUpdates(it) }
+        } catch (_: SecurityException) {
+        } finally {
+            gpsListener = null
+            locationManager = null
+            gpsTracking = false
+            gpsButton.text = "بدء عداد سرعة GPS"
+            gpsSpeedDisplay.text = gpsSpeedKph?.let {
+                "سرعة GPS: %.1f كم/س • متوقف".format(Locale.getDefault(), it)
+            } ?: "سرعة GPS: — كم/س"
+        }
+    }
+
+    override fun onPause() {
+        if (gpsTracking) stopGpsTracking()
+        super.onPause()
     }
 
     private fun loadPairedDevices() {
@@ -481,42 +729,166 @@ class MainActivity : Activity() {
         connectButton.isEnabled = available && !connected
         disconnectButton.isEnabled = available && connected
         operationButtons.forEach { it.isEnabled = available && connected }
+        loggingButton.isEnabled = connected && (!busy.get() || logging.get())
+        exportButton.isEnabled = !busy.get() && synchronized(logLock) { logRows.size > 1 }
         val alpha = if (available) 1f else 0.5f
         refreshButton.alpha = alpha
         connectButton.alpha = alpha
         disconnectButton.alpha = alpha
         operationButtons.forEach { it.alpha = alpha }
+        loggingButton.alpha = if (loggingButton.isEnabled) 1f else 0.5f
+        exportButton.alpha = if (exportButton.isEnabled) 1f else 0.5f
     }
 
     private fun readLive() {
-        runOperation("قراءة البيانات", {
-            val rpm = pidBytes(command("010C"), 0x0C, 2)
-                ?.let { ((it[0] * 256 + it[1]) / 4).toString() } ?: "غير متاح"
-            val speed = pidBytes(command("010D"), 0x0D, 1)
-                ?.firstOrNull()?.toString() ?: "غير متاح"
-            val coolant = pidBytes(command("0105"), 0x05, 1)
-                ?.firstOrNull()?.minus(40)?.toString() ?: "غير متاح"
-            val load = pidBytes(command("0104"), 0x04, 1)
-                ?.firstOrNull()?.let { "%d".format(it * 100 / 255) } ?: "غير متاح"
-            val throttle = pidBytes(command("0111"), 0x11, 1)
-                ?.firstOrNull()?.let { "%d".format(it * 100 / 255) } ?: "غير متاح"
-            val voltage = Regex("""\d+(?:\.\d+)?""")
-                .find(command("ATRV"))?.value ?: "غير متاح"
-            LiveValues(rpm, speed, coolant, load, throttle, voltage)
-        }) { values ->
-            metricViews["rpm"]?.text = values.rpm
-            metricViews["speed"]?.text = values.speed
-            metricViews["coolant"]?.text = values.coolant
-            metricViews["load"]?.text = values.load
-            metricViews["throttle"]?.text = values.throttle
-            metricViews["voltage"]?.text = values.voltage
-            result.text = "تم تحديث القراءات • ${timeNow()}\n\n" +
-                "RPM: ${values.rpm}\n" +
-                "السرعة: ${values.speed} كم/س\n" +
-                "حرارة سائل التبريد: ${values.coolant} °C\n" +
-                "حمل المحرك: ${values.load}%\n" +
-                "فتحة الخانق: ${values.throttle}%\n" +
-                "جهد المحول: ${values.voltage} V"
+        runOperation("قراءة البيانات", { readLiveValues() }) { values ->
+            renderLiveValues(values)
+            showResult("البيانات الحية", liveSummary(values))
+        }
+    }
+
+    private fun readLiveValues(): LiveValues {
+        val rpm = pidBytes(command("010C"), 0x0C, 2)
+            ?.let { ((it[0] * 256 + it[1]) / 4).toString() } ?: "غير متاح"
+        val speed = pidBytes(command("010D"), 0x0D, 1)
+            ?.firstOrNull()?.toString() ?: "غير متاح"
+        val coolant = pidBytes(command("0105"), 0x05, 1)
+            ?.firstOrNull()?.minus(40)?.toString() ?: "غير متاح"
+        val load = pidBytes(command("0104"), 0x04, 1)
+            ?.firstOrNull()?.let { "%d".format(Locale.US, it * 100 / 255) } ?: "غير متاح"
+        val throttle = pidBytes(command("0111"), 0x11, 1)
+            ?.firstOrNull()?.let { "%d".format(Locale.US, it * 100 / 255) } ?: "غير متاح"
+        val fuelPressure = pidBytes(command("010A"), 0x0A, 1)
+            ?.firstOrNull()?.let { (it * 3).toString() } ?: "غير متاح"
+        val intakeTemp = pidBytes(command("010F"), 0x0F, 1)
+            ?.firstOrNull()?.minus(40)?.toString() ?: "غير متاح"
+        val battery = pidBytes(command("0142"), 0x42, 2)
+            ?.let { "%.2f".format(Locale.US, (it[0] * 256 + it[1]) / 1000.0) }
+        val voltage = battery ?: Regex("""\d+(?:\.\d+)?""")
+            .find(command("ATRV"))?.value ?: "غير متاح"
+        return LiveValues(rpm, speed, coolant, load, throttle, voltage, fuelPressure, intakeTemp)
+    }
+
+    private fun renderLiveValues(values: LiveValues) {
+        metricViews["rpm"]?.text = values.rpm
+        metricViews["speed"]?.text = values.speed
+        metricViews["coolant"]?.text = values.coolant
+        metricViews["load"]?.text = values.load
+        metricViews["throttle"]?.text = values.throttle
+        metricViews["voltage"]?.text = values.voltage
+        metricViews["fuelPressure"]?.text = values.fuelPressure
+        metricViews["intakeTemp"]?.text = values.intakeTemp
+        values.speed.toFloatOrNull()?.let { addSpeedSample(it) }
+    }
+
+    private fun liveSummary(values: LiveValues) =
+        "RPM: ${values.rpm}\n" +
+            "سرعة OBD-II: ${values.speed} كم/س\n" +
+            "سرعة GPS: ${gpsSpeedKph?.let { "%.1f كم/س".format(Locale.getDefault(), it) } ?: "غير متاحة"}\n" +
+            "حرارة سائل التبريد: ${values.coolant} °C\n" +
+            "حرارة هواء السحب: ${values.intakeTemp} °C\n" +
+            "ضغط الوقود (PID 0A): ${values.fuelPressure} kPa\n" +
+            "حمل المحرك: ${values.load}%\n" +
+            "فتحة الخانق: ${values.throttle}%\n" +
+            "جهد النظام: ${values.voltage} V"
+
+    private fun toggleLogging() {
+        if (logging.get()) {
+            logging.set(false)
+            loggingButton.text = "جارٍ إيقاف التسجيل..."
+            return
+        }
+        if (!connected) {
+            showResult("تسجيل البيانات", "اتصل بمحول ELM327 أولاً.")
+            return
+        }
+        if (!busy.compareAndSet(false, true)) return
+
+        logging.set(true)
+        synchronized(logLock) {
+            if (logRows.isEmpty()) {
+                logRows.add("timestamp,rpm,obd_speed_kmh,gps_speed_kmh,coolant_c,intake_c,fuel_pressure_kpa,engine_load_pct,throttle_pct,voltage_v")
+            }
+        }
+        loggingButton.text = "إيقاف تسجيل البيانات"
+        setStatus("● جارٍ تسجيل البيانات", Color.rgb(112, 157, 255))
+        updateControls()
+        thread {
+            try {
+                while (logging.get() && connected) {
+                    val values = readLiveValues()
+                    val timestamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
+                    val gps = gpsSpeedKph?.let { "%.1f".format(Locale.US, it) } ?: ""
+                    val csvRow = listOf(
+                        timestamp,
+                        values.rpm,
+                        values.speed,
+                        gps,
+                        values.coolant,
+                        values.intakeTemp,
+                        values.fuelPressure,
+                        values.load,
+                        values.throttle,
+                        values.voltage
+                    ).joinToString(",")
+                    synchronized(logLock) { logRows.add(csvRow) }
+                    runOnUiThread {
+                        renderLiveValues(values)
+                        result.text = "تسجيل حي • $timestamp\n\n${liveSummary(values)}"
+                        exportButton.isEnabled = true
+                        exportButton.alpha = 1f
+                    }
+                    Thread.sleep(1000)
+                }
+            } catch (error: Exception) {
+                logging.set(false)
+                runOnUiThread {
+                    showResult("توقف تسجيل البيانات", error.message ?: "انقطع الاتصال بالمحول.")
+                }
+            } finally {
+                logging.set(false)
+                busy.set(false)
+                runOnUiThread {
+                    loggingButton.text = "بدء تسجيل البيانات"
+                    setStatus(if (connected) "● متصل" else "● انقطع الاتصال",
+                        if (connected) mint else Color.rgb(255, 125, 125))
+                    updateControls()
+                }
+            }
+        }
+    }
+
+    private fun exportLog() {
+        val snapshot = synchronized(logLock) { logRows.toList() }
+        if (snapshot.size <= 1) {
+            showResult("تصدير السجل", "لا توجد قراءات مسجلة بعد.")
+            return
+        }
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "text/csv"
+            putExtra(Intent.EXTRA_TITLE, "obd2-ahmad-${System.currentTimeMillis()}.csv")
+        }
+        pendingCsv = snapshot.joinToString("\n") + "\n"
+        startActivityForResult(intent, REQUEST_SAVE_CSV)
+    }
+
+    private var pendingCsv: String? = null
+
+    @Deprecated("Deprecated in Android")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQUEST_SAVE_CSV) return
+        val csv = pendingCsv
+        pendingCsv = null
+        if (resultCode != RESULT_OK || data?.data == null || csv == null) return
+        try {
+            contentResolver.openOutputStream(data.data!!)?.bufferedWriter(Charsets.UTF_8)?.use {
+                it.write(csv)
+            } ?: throw IOException("تعذر فتح ملف التصدير")
+            showResult("تصدير السجل", "تم حفظ ملف CSV بنجاح.")
+        } catch (error: Exception) {
+            showResult("فشل تصدير السجل", error.message ?: "تعذر كتابة الملف.")
         }
     }
 
@@ -536,22 +908,28 @@ class MainActivity : Activity() {
     }
 
     private fun readCodes() {
-        runOperation("قراءة أكواد الأعطال", { command("03") }) { raw ->
-            val codes = decodeDtc(raw)
+        readDtcMode("03", "43", "الأكواد المخزنة")
+    }
+
+    private fun readDtcMode(mode: String, positiveResponse: String, title: String) {
+        runOperation("قراءة $title", { command(mode) }) { raw ->
+            val codes = decodeDtc(raw, positiveResponse)
             val detail = when {
                 codes == null -> "الاستجابة:\n$raw"
-                codes.isEmpty() -> "لم تُرجع وحدة المحرك أكواد أعطال مخزنة."
-                else -> "الأكواد المخزنة:\n${codes.joinToString("\n")}"
+                codes.isEmpty() -> "لا توجد أكواد في هذه الفئة، أو أن وحدة التحكم لا تدعمها."
+                else -> codes.joinToString("\n\n") { code ->
+                    "$code — ${dtcDescription(code)}"
+                }
             }
-            showResult("أكواد المحرك • Mode 03", detail)
+            showResult("$title • Mode $mode", detail)
         }
     }
 
-    private fun decodeDtc(raw: String): List<String>? {
+    private fun decodeDtc(raw: String, responseCode: String): List<String>? {
         val compact = raw.uppercase().replace(Regex("[^0-9A-F]"), "")
-        val start = compact.indexOf("43")
+        val start = compact.indexOf(responseCode)
         if (start < 0) return null
-        val data = compact.substring(start + 2)
+        val data = compact.substring(start + responseCode.length)
         val families = charArrayOf('P', 'C', 'B', 'U')
         val codes = mutableListOf<String>()
         var index = 0
@@ -562,10 +940,78 @@ class MainActivity : Activity() {
             if (first == 0 && second == 0) continue
             val family = families[(first shr 6) and 0x03]
             val digit = (first shr 4) and 0x03
-            val code = "$family$digit${first and 0x0F}${second.toString(16).uppercase().padStart(2, '0')}"
+            val code = "$family$digit${(first and 0x0F).toString(16).uppercase()}" +
+                second.toString(16).uppercase().padStart(2, '0')
             codes.add(code)
         }
         return codes
+    }
+
+    private fun dtcDescription(code: String): String {
+        val description = when (code) {
+            "P0100" -> "خلل في دائرة قياس تدفق الهواء"
+            "P0115" -> "خلل في دائرة حساس حرارة سائل التبريد"
+            "P0120" -> "خلل في دائرة حساس موضع الخانق"
+            "P0130" -> "خلل في دائرة حساس الأكسجين"
+            "P0171" -> "خليط الوقود والهواء فقير في البنك 1"
+            "P0172" -> "خليط الوقود والهواء غني في البنك 1"
+            "P0300" -> "اكتشاف اختلال احتراق عشوائي أو متعدد"
+            "P0301" -> "اختلال احتراق في الأسطوانة 1"
+            "P0302" -> "اختلال احتراق في الأسطوانة 2"
+            "P0303" -> "اختلال احتراق في الأسطوانة 3"
+            "P0304" -> "اختلال احتراق في الأسطوانة 4"
+            "P0305" -> "اختلال احتراق في الأسطوانة 5"
+            "P0306" -> "اختلال احتراق في الأسطوانة 6"
+            "P0420" -> "كفاءة المحول الحفاز أقل من الحد في البنك 1"
+            "P0430" -> "كفاءة المحول الحفاز أقل من الحد في البنك 2"
+            "P0440" -> "خلل في نظام التحكم بأبخرة الوقود"
+            "P0441" -> "تدفق تطهير أبخرة الوقود غير صحيح"
+            "P0442" -> "تسرّب صغير في نظام أبخرة الوقود"
+            "P0455" -> "تسرّب كبير في نظام أبخرة الوقود"
+            "P0500" -> "خلل في إشارة حساس سرعة السيارة"
+            "P0700" -> "وحدة ناقل الحركة تطلب فحصًا؛ يلزم جهاز يدعم TCM لقراءة التفاصيل"
+            else -> null
+        }
+        return description ?: "لا يتوفر شرح محلي لهذا الرمز؛ تحقّق من مرجع صيانة موثوق."
+    }
+
+    private fun readFreezeFrame() {
+        runOperation("قراءة إطار التجميد", {
+            val rpm = framePidBytes(command("020C00"), 0x0C, 2)
+                ?.let { ((it[0] * 256 + it[1]) / 4).toString() } ?: "غير متاح"
+            val speed = framePidBytes(command("020D00"), 0x0D, 1)
+                ?.firstOrNull()?.toString() ?: "غير متاح"
+            val coolant = framePidBytes(command("020500"), 0x05, 1)
+                ?.firstOrNull()?.minus(40)?.toString() ?: "غير متاح"
+            val intake = framePidBytes(command("020F00"), 0x0F, 1)
+                ?.firstOrNull()?.minus(40)?.toString() ?: "غير متاح"
+            listOf(
+                "RPM عند تسجيل العطل: $rpm",
+                "السرعة: $speed كم/س",
+                "حرارة سائل التبريد: $coolant °C",
+                "حرارة هواء السحب: $intake °C"
+            ).joinToString("\n")
+        }) { details ->
+            showResult(
+                "إطار التجميد • Frame 00",
+                "$details\n\nقد لا تدعم السيارة أو محول ELM327 كل عناصر الإطار."
+            )
+        }
+    }
+
+    private fun framePidBytes(raw: String, pid: Int, count: Int): List<Int>? {
+        val compact = raw.uppercase().replace(Regex("[^0-9A-F]"), "")
+        val marker = "42" + pid.toString(16).uppercase().padStart(2, '0') + "00"
+        val start = compact.indexOf(marker)
+        val dataStart = start + marker.length
+        if (start < 0 || compact.length < dataStart + count * 2) return null
+        return try {
+            (0 until count).map { offset ->
+                compact.substring(dataStart + offset * 2, dataStart + offset * 2 + 2).toInt(16)
+            }
+        } catch (_: NumberFormatException) {
+            null
+        }
     }
 
     private fun readReadiness() {
@@ -576,8 +1022,21 @@ class MainActivity : Activity() {
             } else {
                 val mil = if ((data[0] and 0x80) != 0) "مضاء" else "غير مضاء"
                 val count = data[0] and 0x7F
-                "لمبة فحص المحرك: $mil\nعدد الأكواد المبلّغ عنها: $count\n" +
-                    "بيانات الجاهزية الخام: ${data.drop(1).joinToString(" ") { it.toString(16).uppercase().padStart(2, '0') }}"
+                val monitorNames = listOf(
+                    "المحول الحفاز",
+                    "المحول الحفاز المدفأ",
+                    "نظام أبخرة الوقود",
+                    "نظام الهواء الثانوي",
+                    "مكيف الهواء",
+                    "حساس الأكسجين",
+                    "سخان حساس الأكسجين",
+                    "EGR / VVT"
+                )
+                val monitors = monitorNames.mapIndexedNotNull { bit, name ->
+                    if ((data[1] and (1 shl bit)) == 0) null
+                    else "$name: ${if ((data[2] and (1 shl bit)) == 0) "جاهز" else "غير مكتمل"}"
+                }.joinToString("\n").ifBlank { "لم تُرجع الوحدة بيانات مراقبة مدعومة." }
+                "لمبة فحص المحرك: $mil\nعدد الأكواد المبلّغ عنها: $count\n\n$monitors"
             }
             showResult("جاهزية الانبعاثات • Mode 01", detail)
         }
@@ -636,6 +1095,7 @@ class MainActivity : Activity() {
         SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
 
     override fun onDestroy() {
+        if (gpsTracking) stopGpsTracking()
         try {
             socket?.close()
         } catch (_: IOException) {
