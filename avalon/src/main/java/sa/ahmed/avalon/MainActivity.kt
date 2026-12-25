@@ -33,10 +33,22 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.locks.ReentrantLock
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
+import kotlin.concurrent.withLock
 
 class MainActivity : Activity() {
+    private enum class ConnectionStage(val label: String) {
+        DISCONNECTED("غير متصل"),
+        BLUETOOTH_CONNECTED("Bluetooth متصل"),
+        ADAPTER_INITIALIZED("تمت تهيئة ELM327"),
+        OBD_PROTOCOL_DETECTED("تم اكتشاف بروتوكول OBD"),
+        ECU_CONNECTED("استجاب كمبيوتر السيارة"),
+        LIVE_DATA_AVAILABLE("البيانات الحية متاحة"),
+        CONNECTION_FAILED("فشل الاتصال")
+    }
+
     companion object {
         private const val REQUEST_SAVE_CSV = 44
     }
@@ -80,6 +92,7 @@ class MainActivity : Activity() {
 
     private val spp = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
     private val busy = AtomicBoolean(false)
+    private val commandLock = ReentrantLock(true)
     private val logging = AtomicBoolean(false)
     private val logLock = Any()
     private val logRows = mutableListOf<String>()
@@ -88,6 +101,19 @@ class MainActivity : Activity() {
     @Volatile private var input: InputStream? = null
     @Volatile private var output: OutputStream? = null
     @Volatile private var connected = false
+    @Volatile private var bluetoothConnected = false
+    @Volatile private var adapterInitialized = false
+    @Volatile private var obdProtocolDetected = false
+    @Volatile private var liveDataAvailable = false
+    @Volatile private var connectionStage = ConnectionStage.DISCONNECTED
+    @Volatile private var detectedProtocol = "لم يُكتشف بعد"
+    @Volatile private var lastCommand = "—"
+    @Volatile private var lastResponse = "—"
+    @Volatile private var connectionFailure = "لم يبدأ الاتصال"
+    @Volatile private var connectionAttempts = 0
+    private var automaticReconnectUsed = false
+    @Volatile private var reconnectAfterOperation = false
+    private val rawConnectionLog = ArrayDeque<String>()
     private var pairedDevices: List<BluetoothDevice> = emptyList()
 
     private lateinit var status: TextView
@@ -103,6 +129,8 @@ class MainActivity : Activity() {
     private lateinit var vehicleHeader: TextView
     private lateinit var vehicleDetails: TextView
     private lateinit var vehicleProtocol: TextView
+    private lateinit var connectionDiagnostics: TextView
+    private lateinit var rawLogView: TextView
     private lateinit var dashboardGrid: LinearLayout
     private lateinit var speedChart: SpeedChart
     private lateinit var screenHost: FrameLayout
@@ -224,6 +252,7 @@ class MainActivity : Activity() {
         setContentView(root)
         showScreen(0)
         updateControls()
+        updateConnectionDiagnostics()
     }
 
     private fun buildHeader(): View = LinearLayout(this).apply {
@@ -432,6 +461,22 @@ class MainActivity : Activity() {
         connection.addView(refreshButton)
         connection.addView(connectButton)
         connection.addView(disconnectButton)
+        connection.addView(text("تشخيص الاتصال", 15f, white, true).apply {
+            setPadding(0, dp(14), 0, dp(4))
+        })
+        connectionDiagnostics = text("", 11f, muted).apply { setTextIsSelectable(true) }
+        connection.addView(connectionDiagnostics)
+        rawLogView = text("لا يوجد سجل أوامر بعد.", 10f, muted).apply {
+            typeface = Typeface.MONOSPACE
+            setTextIsSelectable(true)
+            maxLines = 12
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            background = rounded(Color.rgb(8, 14, 24), 12)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+        }
+        connection.addView(rawLogView, LinearLayout.LayoutParams(-1, dp(160)).apply {
+            topMargin = dp(8)
+        })
         page.addView(connection)
 
         val vehicle = card()
@@ -544,6 +589,59 @@ class MainActivity : Activity() {
                 15
             )
         }
+        if (index == 2) updateConnectionDiagnostics()
+    }
+
+    private fun setConnectionStage(stage: ConnectionStage, failure: String? = null) {
+        connectionStage = stage
+        if (failure != null) connectionFailure = failure
+        runOnUiThread {
+            if (::status.isInitialized) {
+                val color = when (stage) {
+                    ConnectionStage.LIVE_DATA_AVAILABLE,
+                    ConnectionStage.ECU_CONNECTED,
+                    ConnectionStage.OBD_PROTOCOL_DETECTED,
+                    ConnectionStage.ADAPTER_INITIALIZED -> mint
+                    ConnectionStage.CONNECTION_FAILED -> Color.rgb(255, 125, 125)
+                    ConnectionStage.BLUETOOTH_CONNECTED -> Color.rgb(255, 193, 103)
+                    ConnectionStage.DISCONNECTED -> Color.rgb(255, 193, 103)
+                }
+                setStatus("● ${stage.label}", color)
+            }
+            updateConnectionDiagnostics()
+        }
+    }
+
+    private fun recordRawExchange(command: String, response: String) {
+        lastCommand = command
+        lastResponse = response.ifBlank { "(لا يوجد رد)" }
+        synchronized(rawConnectionLog) {
+            rawConnectionLog.addLast("[${timeNow()}] > $command\n${lastResponse.trim()}")
+            while (rawConnectionLog.size > 30) rawConnectionLog.removeFirst()
+        }
+        if (::connectionDiagnostics.isInitialized) {
+            runOnUiThread { updateConnectionDiagnostics() }
+        }
+    }
+
+    private fun updateConnectionDiagnostics() {
+        if (!::connectionDiagnostics.isInitialized || !::rawLogView.isInitialized) return
+        connectionDiagnostics.text = listOf(
+            "الحالة: ${connectionStage.label}",
+            "Bluetooth: ${if (bluetoothConnected) "متصل" else "غير متصل"}",
+            "تهيئة ELM327: ${if (adapterInitialized) "مكتملة" else "غير مكتملة"}",
+            "بروتوكول OBD: ${if (obdProtocolDetected) detectedProtocol else "لم يُكتشف"}",
+            "استجابة ECU: ${if (connected) "تم التحقق من Mode 01 PID 00" else "غير متصلة"}",
+            "بيانات حية: ${if (liveDataAvailable) "استجابة PID صالحة" else "لم تُتحقق بعد"}",
+            "محاولات الاتصال: $connectionAttempts",
+            "آخر أمر: $lastCommand",
+            "آخر رد خام: ${lastResponse.trim().ifBlank { "—" }}",
+            "سبب الفشل: $connectionFailure"
+        ).joinToString("\n")
+        val log = synchronized(rawConnectionLog) {
+            rawConnectionLog.toList().takeLast(12).joinToString("\n\n")
+        }
+        rawLogView.text = log.ifBlank { "لا يوجد سجل أوامر بعد." }
     }
 
     private fun addOperationPair(
@@ -983,9 +1081,10 @@ class MainActivity : Activity() {
         )
     }
 
-    private fun connectSelected() {
+    private fun connectSelected(automatic: Boolean = false) {
         if (!hasBluetoothPermission()) return
-        if (connected) {
+        if (!automatic) automaticReconnectUsed = false
+        if (bluetoothConnected) {
             showResult("الاتصال", "المحول متصل بالفعل.")
             return
         }
@@ -1002,42 +1101,129 @@ class MainActivity : Activity() {
             return
         }
 
-        setStatus("● جارٍ الاتصال بالمحول...", Color.rgb(112, 157, 255))
+        connected = false
+        bluetoothConnected = false
+        adapterInitialized = false
+        obdProtocolDetected = false
+        liveDataAvailable = false
+        detectedProtocol = "لم يُكتشف بعد"
+        connectionFailure = "جارٍ بدء الاتصال"
+        connectionAttempts = 0
+        synchronized(rawConnectionLog) { rawConnectionLog.clear() }
+        setStatus("● جارٍ الاتصال عبر Bluetooth...", Color.rgb(112, 157, 255))
+        updateConnectionDiagnostics()
         updateControls()
         thread {
-            var newSocket: BluetoothSocket? = null
+            var lastError: Exception? = null
             try {
-                newSocket = device.createRfcommSocketToServiceRecord(spp)
-                newSocket.connect()
-                socket = newSocket
-                input = newSocket.inputStream
-                output = newSocket.outputStream
-                listOf("ATZ", "ATE0", "ATL0", "ATS0", "ATH0", "ATSP0").forEach {
-                    command(it)
-                }
-                val protocol = command("ATDP")
-                connected = true
-                runOnUiThread {
-                    setStatus("● متصل: ${device.name ?: device.address}", mint)
-                    showResult("الاتصال", "تم الاتصال وتهيئة محول ELM327.\nالبروتوكول المكتشف: $protocol")
+                for (attempt in 1..2) {
+                    connectionAttempts = attempt
+                    runOnUiThread { updateConnectionDiagnostics() }
+                    var newSocket: BluetoothSocket? = null
+                    try {
+                        newSocket = device.createRfcommSocketToServiceRecord(spp)
+                        newSocket.connect()
+                        socket = newSocket
+                        input = newSocket.inputStream
+                        output = newSocket.outputStream
+                        bluetoothConnected = true
+                        setConnectionStage(ConnectionStage.BLUETOOTH_CONNECTED)
+
+                        initializeElm()
+                        adapterInitialized = true
+                        setConnectionStage(ConnectionStage.ADAPTER_INITIALIZED)
+
+                        val supportedPids = command("0100", 5000)
+                        val pid00 = pidBytes(supportedPids, 0x00, 4)
+                        if (pid00 == null) {
+                            throw IOException(
+                                "المحول مهيأ لكن لم تصل استجابة ECU صحيحة لـ 0100: " +
+                                    supportedPids.trim()
+                            )
+                        }
+
+                        val protocolName = command("ATDP", 2500).trim()
+                        val protocolNumber = command("ATDPN", 2500).trim()
+                        if (isElmFailure(protocolName) || isElmFailure(protocolNumber) ||
+                            protocolNumber.isBlank() || protocolNumber == "A0" || protocolNumber == "0"
+                        ) {
+                            throw IOException(
+                                "استجاب ECU لكن تعذر تحديد البروتوكول: " +
+                                    "${protocolName.ifBlank { "بدون رد" }} / " +
+                                    protocolNumber.ifBlank { "بدون رد" }
+                            )
+                        }
+                        detectedProtocol = "$protocolName (ATDPN $protocolNumber)"
+                        obdProtocolDetected = true
+                        setConnectionStage(ConnectionStage.OBD_PROTOCOL_DETECTED)
+
+                        connected = true
+                        setConnectionStage(ConnectionStage.ECU_CONNECTED)
+                        val rpmOk = probePid("010C", 0x0C, 2)
+                        val speedOk = probePid("010D", 0x0D, 1)
+                        val coolantOk = probePid("0105", 0x05, 1)
+                        liveDataAvailable = rpmOk || speedOk || coolantOk
+                        if (automatic) automaticReconnectUsed = true
+                        val unavailableTests = buildList {
+                            if (!rpmOk) add("RPM")
+                            if (!speedOk) add("السرعة")
+                            if (!coolantOk) add("حرارة سائل التبريد")
+                        }
+                        connectionFailure = when {
+                            unavailableTests.isEmpty() -> "لا يوجد"
+                            liveDataAvailable -> "استجاب ECU؛ لم تتوفر بعض PIDs: ${unavailableTests.joinToString()}"
+                            else -> "استجاب ECU لـ 0100 لكن لم تتوفر PIDs: ${unavailableTests.joinToString()}."
+                        }
+                        setConnectionStage(
+                            if (liveDataAvailable) ConnectionStage.LIVE_DATA_AVAILABLE
+                            else ConnectionStage.ECU_CONNECTED,
+                            connectionFailure
+                        )
+                        runOnUiThread {
+                            val tests = listOf(
+                                "RPM ${if (rpmOk) "✓" else "غير مدعوم/لا رد"}",
+                                "السرعة ${if (speedOk) "✓" else "غير مدعومة/لا رد"}",
+                                "الحرارة ${if (coolantOk) "✓" else "غير مدعومة/لا رد"}"
+                            ).joinToString("\n")
+                            showResult(
+                                "اتصال ECU تم التحقق منه",
+                                "محول ELM327 جاهز؛ استجابة 0100 صحيحة.\n" +
+                                    "البروتوكول: $detectedProtocol\n$tests"
+                            )
+                        }
+                        return@thread
+                    } catch (error: Exception) {
+                        lastError = error
+                        try {
+                            newSocket?.close()
+                        } catch (_: IOException) {
+                        }
+                        connected = false
+                        bluetoothConnected = false
+                        adapterInitialized = false
+                        obdProtocolDetected = false
+                        liveDataAvailable = false
+                        socket = null
+                        input = null
+                        output = null
+                        if (attempt < 2) Thread.sleep(350)
+                    }
                 }
             } catch (error: Exception) {
-                try {
-                    newSocket?.close()
-                } catch (_: IOException) {
-                }
-                connected = false
-                socket = null
-                input = null
-                output = null
-                runOnUiThread {
-                    setStatus("● فشل الاتصال", Color.rgb(255, 125, 125))
-                    showResult(
-                        "تعذر الاتصال",
-                        "${error.message ?: "تحقق من اقتران المحول"}\n\nتأكد من أن المحول Bluetooth Classic وأنه غير متصل بجهاز آخر."
-                    )
-                }
+                lastError = error
             } finally {
+                val message = lastError?.message ?: "تعذر فتح اتصال Bluetooth."
+                connectionFailure = message
+                if (!connected) setConnectionStage(ConnectionStage.CONNECTION_FAILED, message)
+                if (!connected) {
+                    runOnUiThread {
+                        showResult(
+                            "فشل اتصال ECU",
+                            "$message\n\nBluetooth وحده لا يعني اتصالًا بكمبيوتر السيارة. " +
+                                "تحقق من المحول، وضع المفتاح، توافق البروتوكول، وجهد البطارية."
+                        )
+                    }
+                }
                 busy.set(false)
                 runOnUiThread { updateControls() }
             }
@@ -1045,47 +1231,115 @@ class MainActivity : Activity() {
     }
 
     private fun disconnect() {
-        if (!connected) return
+        if (!bluetoothConnected) return
         try {
             socket?.close()
         } catch (_: IOException) {
         } finally {
             connected = false
+            bluetoothConnected = false
+            adapterInitialized = false
+            obdProtocolDetected = false
+            liveDataAvailable = false
+            detectedProtocol = "لم يُكتشف بعد"
+            connectionFailure = "تم قطع الاتصال يدويًا"
             socket = null
             input = null
             output = null
-            setStatus("● غير متصل", Color.rgb(255, 190, 90))
+            setConnectionStage(ConnectionStage.DISCONNECTED, connectionFailure)
             showResult("الاتصال", "تم قطع الاتصال بالمحول.")
             updateControls()
         }
     }
 
-    @Synchronized
+    private fun initializeElm() {
+        val initCommands = listOf("ATZ", "ATE0", "ATL0", "ATS0", "ATH1", "ATSP0")
+        initCommands.forEachIndexed { index, cmd ->
+            val response = command(cmd, if (index == 0) 5000 else 2000)
+            if (isElmFailure(response) || response.isBlank()) {
+                throw IOException("فشل تهيئة ELM327 عند $cmd: ${response.ifBlank { "بدون رد" }}")
+            }
+            if (cmd != "ATZ" && !response.contains("OK", ignoreCase = true)) {
+                throw IOException("لم يؤكد المحول الأمر $cmd: ${response.trim()}")
+            }
+        }
+    }
+
+    private fun probePid(cmd: String, pid: Int, byteCount: Int): Boolean =
+        pidBytes(command(cmd, 2500), pid, byteCount) != null
+
+    private fun markConnectionLost(reason: String) {
+        connected = false
+        liveDataAvailable = false
+        connectionFailure = reason
+        setConnectionStage(ConnectionStage.CONNECTION_FAILED, reason)
+        if (bluetoothConnected && !automaticReconnectUsed) {
+            automaticReconnectUsed = true
+            reconnectAfterOperation = true
+            try {
+                socket?.close()
+            } catch (_: IOException) {
+            }
+            socket = null
+            input = null
+            output = null
+            bluetoothConnected = false
+        }
+    }
+
+    private fun isElmFailure(raw: String): Boolean {
+        val response = raw.uppercase(Locale.US)
+        return listOf(
+            "UNABLE TO CONNECT",
+            "CAN ERROR",
+            "BUS ERROR",
+            "BUS INIT: ERROR",
+            "STOPPED",
+            "NO DATA",
+            "?"
+        ).any(response::contains)
+    }
+
     @Throws(IOException::class, InterruptedException::class)
     private fun command(cmd: String): String = command(cmd, 3000)
 
-    @Synchronized
     @Throws(IOException::class, InterruptedException::class)
-    private fun command(cmd: String, timeoutMs: Int): String {
-        val out = output ?: throw IOException("غير متصل")
-        val inp = input ?: throw IOException("غير متصل")
-        out.write((cmd + "\r").toByteArray(Charsets.US_ASCII))
-        out.flush()
-
+    private fun command(cmd: String, timeoutMs: Int): String = commandLock.withLock {
+        val out = output ?: throw IOException("محول Bluetooth غير متصل.")
+        val inp = input ?: throw IOException("محول Bluetooth غير متصل.")
+        val command = cmd.trim().uppercase(Locale.US)
         val response = StringBuilder()
-        val deadline = System.currentTimeMillis() + timeoutMs
-        while (System.currentTimeMillis() < deadline) {
-            while (inp.available() > 0) {
-                val value = inp.read()
-                if (value < 0) throw IOException("انقطع اتصال المحول")
-                val character = value.toChar()
-                if (character == '>') return response.toString().trim()
-                if (character != '\r' && character != '\n') response.append(character)
+        try {
+            out.write((command + "\r").toByteArray(Charsets.US_ASCII))
+            out.flush()
+            val deadline = System.currentTimeMillis() + timeoutMs
+            var promptReceived = false
+            while (System.currentTimeMillis() < deadline) {
+                while (inp.available() > 0) {
+                    val value = inp.read()
+                    if (value < 0) throw IOException("انقطع اتصال المحول أثناء قراءة الرد.")
+                    val character = value.toChar()
+                    if (character == '>') {
+                        promptReceived = true
+                        break
+                    }
+                    response.append(character)
+                }
+                if (promptReceived) break
+                Thread.sleep(10)
             }
-            Thread.sleep(20)
+            val raw = response.toString()
+            if (!promptReceived) {
+                throw java.net.SocketTimeoutException(
+                    "انتهت مهلة الأمر $command. الرد الجزئي: ${raw.trim().ifBlank { "بدون رد" }}"
+                )
+            }
+            recordRawExchange(command, raw)
+            raw
+        } catch (error: Exception) {
+            recordRawExchange(command, response.toString() + "\n[${error.message}]")
+            throw error
         }
-        if (response.isEmpty()) throw IOException("لم تصل استجابة من المحول")
-        return response.toString().trim()
     }
 
     private fun <T> runOperation(
@@ -1094,7 +1348,10 @@ class MainActivity : Activity() {
         render: (T) -> Unit = { showResult(title, it.toString()) }
     ) {
         if (!connected) {
-            showResult("المحول غير متصل", "اتصل بمحول ELM327 أولاً.")
+            showResult(
+                "كمبيوتر السيارة غير متصل",
+                "اتصال Bluetooth بالمحول وحده لا يكفي. اتصل بالمحول وانتظر التحقق من استجابة ECU."
+            )
             return
         }
         if (!busy.compareAndSet(false, true)) return
@@ -1105,20 +1362,29 @@ class MainActivity : Activity() {
             try {
                 val value = work()
                 runOnUiThread {
-                    setStatus("● متصل", mint)
+                    setStatus("● ${connectionStage.label}", mint)
                     render(value)
                 }
             } catch (error: Exception) {
+                if (error is IOException) {
+                    markConnectionLost(error.message ?: "انتهت مهلة اتصال ECU.")
+                }
                 runOnUiThread {
                     setStatus(
-                        if (connected) "● متصل" else "● انقطع الاتصال",
+                        if (connected) "● ${connectionStage.label}" else "● انقطع الاتصال",
                         if (connected) mint else Color.rgb(255, 125, 125)
                     )
                     showResult("تعذر $title", error.message ?: "تحقق من المحول وحاول مرة أخرى.")
                 }
             } finally {
                 busy.set(false)
-                runOnUiThread { updateControls() }
+                runOnUiThread {
+                    updateControls()
+                    if (reconnectAfterOperation) {
+                        reconnectAfterOperation = false
+                        connectSelected(automatic = true)
+                    }
+                }
             }
         }
     }
@@ -1126,9 +1392,9 @@ class MainActivity : Activity() {
     private fun updateControls() {
         val available = !busy.get()
         refreshButton.isEnabled = available
-        if (::vehicleSpinner.isInitialized) vehicleSpinner.isEnabled = available && !connected
-        connectButton.isEnabled = available && !connected
-        disconnectButton.isEnabled = available && connected
+        if (::vehicleSpinner.isInitialized) vehicleSpinner.isEnabled = available && !bluetoothConnected
+        connectButton.isEnabled = available && !bluetoothConnected
+        disconnectButton.isEnabled = available && bluetoothConnected
         operationButtons.forEach { it.isEnabled = available && connected }
         loggingButton.isEnabled = connected && (!busy.get() || logging.get())
         exportButton.isEnabled = !busy.get() && synchronized(logLock) { logRows.size > 1 }
@@ -1149,11 +1415,17 @@ class MainActivity : Activity() {
     }
 
     private fun readLiveValues(): LiveValues {
-        val rpm = pidBytes(fastCommand("010C"), 0x0C, 2)
+        val rpmRaw = fastCommand("010C")
+        val rpmData = pidBytes(rpmRaw, 0x0C, 2)
+        val rpm = rpmData
             ?.let { ((it[0] * 256 + it[1]) / 4).toString() } ?: "غير متاح"
-        val speed = pidBytes(fastCommand("010D"), 0x0D, 1)
+        val speedRaw = fastCommand("010D")
+        val speedData = pidBytes(speedRaw, 0x0D, 1)
+        val speed = speedData
             ?.firstOrNull()?.toString() ?: "غير متاح"
-        val coolant = pidBytes(fastCommand("0105"), 0x05, 1)
+        val coolantRaw = fastCommand("0105")
+        val coolantData = pidBytes(coolantRaw, 0x05, 1)
+        val coolant = coolantData
             ?.firstOrNull()?.minus(40)?.toString() ?: "غير متاح"
         val load = pidBytes(fastCommand("0104"), 0x04, 1)
             ?.firstOrNull()?.let { "%d".format(Locale.US, it * 100 / 255) } ?: "غير متاح"
@@ -1170,14 +1442,38 @@ class MainActivity : Activity() {
             ?.let { "%.2f".format(Locale.US, (it[0] * 256 + it[1]) / 1000.0) }
         val voltage = battery ?: Regex("""\d+(?:\.\d+)?""")
             .find(fastCommand("ATRV"))?.value ?: "غير متاح"
+        liveDataAvailable = rpmData != null || speedData != null || coolantData != null
+        if (liveDataAvailable) {
+            connectionFailure = "لا يوجد"
+            setConnectionStage(ConnectionStage.LIVE_DATA_AVAILABLE)
+        } else if (connected) {
+            connectionFailure = "لم تصل استجابة PID صالحة لـ RPM/السرعة/الحرارة بعد انتهاء المهلة."
+            setConnectionStage(ConnectionStage.ECU_CONNECTED, connectionFailure)
+        } else {
+            setConnectionStage(ConnectionStage.CONNECTION_FAILED, connectionFailure)
+        }
         return LiveValues(rpm, speed, coolant, load, throttle, voltage, fuelPressure, intakeTemp, maf)
     }
 
     private fun fastCommand(cmd: String): String =
-        try {
-            command(cmd, 700)
-        } catch (_: Exception) {
-            "NO DATA"
+        if (!connected) {
+            "ECU_DISCONNECTED"
+        } else {
+            try {
+                command(cmd, 1800).also { response ->
+                    if (isElmFailure(response)) {
+                        connectionFailure = "$cmd: ${response.trim()}"
+                    }
+                }
+            } catch (error: Exception) {
+                val reason = "$cmd: ${error.message ?: "تعذر استلام رد"}"
+                if (error is java.net.SocketTimeoutException || error is IOException) {
+                    markConnectionLost(reason)
+                } else {
+                    connectionFailure = reason
+                }
+                "TIMEOUT: ${error.message ?: "تعذر استلام رد"}"
+            }
         }
 
     private fun renderLiveValues(values: LiveValues) {
@@ -1272,6 +1568,10 @@ class MainActivity : Activity() {
                     setStatus(if (connected) "● متصل" else "● انقطع الاتصال",
                         if (connected) mint else Color.rgb(255, 125, 125))
                     updateControls()
+                    if (reconnectAfterOperation) {
+                        reconnectAfterOperation = false
+                        connectSelected(automatic = true)
+                    }
                 }
             }
         }
@@ -1331,7 +1631,7 @@ class MainActivity : Activity() {
     }
 
     private fun readDtcMode(mode: String, positiveResponse: String, title: String) {
-        runOperation("قراءة $title", { command(mode, 1500) }) { raw ->
+        runOperation("قراءة $title", { command(mode, 5000) }) { raw ->
             val codes = decodeDtc(raw, positiveResponse)
             val detail = when {
                 codes == null -> "الاستجابة:\n$raw"
@@ -1612,6 +1912,10 @@ class MainActivity : Activity() {
         } catch (_: IOException) {
         }
         connected = false
+        bluetoothConnected = false
+        adapterInitialized = false
+        obdProtocolDetected = false
+        liveDataAvailable = false
         socket = null
         input = null
         output = null
