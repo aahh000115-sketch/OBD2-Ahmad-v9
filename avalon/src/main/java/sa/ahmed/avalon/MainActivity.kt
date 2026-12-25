@@ -53,6 +53,31 @@ class MainActivity : Activity() {
         val maf: String
     )
 
+    private data class VehicleProfile(
+        val id: String,
+        val displayName: String,
+        val engine: String,
+        val market: String,
+        val protocol: String
+    )
+
+    private val vehicleProfiles = listOf(
+        VehicleProfile(
+            "toyota-avalon-2015",
+            "Toyota Avalon 2015",
+            "2GR-FE • 3.5L V6",
+            "عام",
+            "OBD-II القياسي • CAN auto"
+        ),
+        VehicleProfile(
+            "toyota-hilux-2015-gcc-27-petrol",
+            "Toyota Hilux 2015 • الخليج",
+            "2TR-FE • 2.7L بنزين",
+            "الخليج",
+            "OBD-II القياسي • CAN auto"
+        )
+    )
+
     private val spp = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
     private val busy = AtomicBoolean(false)
     private val logging = AtomicBoolean(false)
@@ -74,6 +99,10 @@ class MainActivity : Activity() {
     private lateinit var exportButton: Button
     private lateinit var gpsButton: Button
     private lateinit var gpsSpeedDisplay: TextView
+    private lateinit var vehicleSpinner: Spinner
+    private lateinit var vehicleHeader: TextView
+    private lateinit var vehicleDetails: TextView
+    private lateinit var vehicleProtocol: TextView
     private lateinit var dashboardGrid: LinearLayout
     private lateinit var speedChart: SpeedChart
     private lateinit var screenHost: FrameLayout
@@ -91,12 +120,13 @@ class MainActivity : Activity() {
     private var gpsListener: LocationListener? = null
     @Volatile private var gpsTracking = false
     @Volatile private var gpsSpeedKph: Float? = null
+    private var selectedVehicle = vehicleProfiles.first()
 
-    private val backgroundColor = Color.rgb(5, 5, 5)
-    private val panelColor = Color.rgb(18, 19, 22)
-    private val raisedColor = Color.rgb(30, 32, 37)
-    private val blue = Color.rgb(229, 46, 45)
-    private val mint = Color.rgb(78, 231, 190)
+    private val backgroundColor = Color.rgb(7, 14, 27)
+    private val panelColor = Color.rgb(16, 27, 45)
+    private val raisedColor = Color.rgb(25, 40, 64)
+    private val blue = Color.rgb(46, 99, 233)
+    private val mint = Color.rgb(86, 134, 255)
     private val muted = Color.rgb(153, 171, 187)
     private val white = Color.rgb(241, 247, 250)
     private val gold = Color.rgb(245, 197, 24)
@@ -105,6 +135,10 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         window.statusBarColor = backgroundColor
         window.navigationBarColor = backgroundColor
+        val savedVehicleId = getSharedPreferences("vehicle", MODE_PRIVATE)
+            .getString("profile_id", vehicleProfiles.first().id)
+        selectedVehicle = vehicleProfiles.firstOrNull { it.id == savedVehicleId }
+            ?: vehicleProfiles.first()
         getSharedPreferences("dashboard", MODE_PRIVATE)
             .getStringSet("metrics", null)
             ?.let {
@@ -207,8 +241,10 @@ class MainActivity : Activity() {
         val titleColumn = LinearLayout(this@MainActivity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(11), 0, dp(8), 0)
-            addView(text("CARCODING", 19f, white, true))
-            addView(text("OBD2 Ahmad  •  TOYOTA AVALON 2015", 10f, muted, true))
+            addView(text("أحمد صغير فحص", 19f, white, true))
+            vehicleHeader = text("PRO MAX", 10f, muted, true)
+            addView(vehicleHeader)
+            updateVehicleLabels()
         }
         addView(titleColumn, LinearLayout.LayoutParams(0, -2, 1f))
 
@@ -309,6 +345,19 @@ class MainActivity : Activity() {
         return scrollPage(page)
     }
 
+    private fun updateVehicleLabels() {
+        if (::vehicleHeader.isInitialized) {
+            vehicleHeader.text =
+                "PRO MAX • ${selectedVehicle.displayName} • ${selectedVehicle.market}"
+        }
+        if (::vehicleDetails.isInitialized) {
+            vehicleDetails.text = selectedVehicle.engine
+        }
+        if (::vehicleProtocol.isInitialized) {
+            vehicleProtocol.text = selectedVehicle.protocol
+        }
+    }
+
     private fun buildDiagnosticsPage(): View {
         val page = pageColumn()
         val intro = card()
@@ -386,9 +435,45 @@ class MainActivity : Activity() {
         page.addView(connection)
 
         val vehicle = card()
-        vehicle.addView(text("المركبة", 15f, white, true))
-        vehicle.addView(text("Toyota Avalon 2015", 13f, mint, true))
-        vehicle.addView(text("2GR-FE  •  3.5L V6", 12f, muted))
+        vehicle.addView(text("ملف المركبة", 15f, white, true))
+        vehicleSpinner = Spinner(this).apply {
+            background = rounded(raisedColor, 13)
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            adapter = ArrayAdapter(
+                this@MainActivity,
+                android.R.layout.simple_spinner_dropdown_item,
+                vehicleProfiles.map { it.displayName }
+            )
+            setSelection(vehicleProfiles.indexOf(selectedVehicle))
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+                override fun onItemSelected(
+                    parent: AdapterView<*>?,
+                    view: View?,
+                    position: Int,
+                    id: Long
+                ) {
+                    val profile = vehicleProfiles.getOrNull(position) ?: return
+                    if (selectedVehicle.id == profile.id) return
+                    selectedVehicle = profile
+                    getSharedPreferences("vehicle", MODE_PRIVATE).edit()
+                        .putString("profile_id", profile.id)
+                        .apply()
+                    updateVehicleLabels()
+                    showResult(
+                        "ملف المركبة",
+                        "${profile.displayName}\n${profile.engine}\n\n" +
+                            "اختيار الملف لا يفعّل أنظمة أو بروتوكولات خاصة غير مدعومة."
+                    )
+                }
+            }
+        }
+        vehicle.addView(vehicleSpinner, LinearLayout.LayoutParams(-1, dp(52)))
+        vehicleDetails = text("", 12f, mint, true)
+        vehicle.addView(vehicleDetails)
+        vehicle.addView(text("تحديد الملف للعرض؛ الاتصال يستخدم اكتشاف بروتوكول OBD-II تلقائيًا.", 11f, muted))
+        vehicleProtocol = text("", 11f, muted)
+        vehicle.addView(vehicleProtocol)
         page.addView(vehicle)
         page.addView(resultPanel())
 
@@ -1041,6 +1126,7 @@ class MainActivity : Activity() {
     private fun updateControls() {
         val available = !busy.get()
         refreshButton.isEnabled = available
+        if (::vehicleSpinner.isInitialized) vehicleSpinner.isEnabled = available && !connected
         connectButton.isEnabled = available && !connected
         disconnectButton.isEnabled = available && connected
         operationButtons.forEach { it.isEnabled = available && connected }
@@ -1423,32 +1509,38 @@ class MainActivity : Activity() {
             } else {
                 val mil = if ((data[0] and 0x80) != 0) "مضاء" else "غير مضاء"
                 val count = data[0] and 0x7F
-                val monitorNames = listOf(
-                    Triple("مراقبة الاختلال", 1, 0),
-                    Triple("نظام الوقود", 1, 1),
-                    Triple("المكونات الشاملة", 1, 2),
-                    Triple("المحول الحفاز", 2, 0),
-                    Triple("المحول الحفاز المدفأ", 2, 1),
-                    Triple("نظام أبخرة الوقود", 2, 2),
-                    Triple("الهواء الثانوي", 2, 3),
-                    Triple("مكيف الهواء", 2, 4),
-                    Triple("حساس الأكسجين", 2, 5),
-                    Triple("سخان حساس الأكسجين", 2, 6),
-                    Triple("EGR / VVT", 2, 7)
+                data class ReadinessMonitor(
+                    val name: String,
+                    val supportedByte: Int?,
+                    val supportedBit: Int,
+                    val readyByte: Int,
+                    val readyBit: Int
                 )
-                val monitors = monitorNames.map { name ->
-                    val (label, supportByte, supportBit) = name
-                    val incompleteBit = if (supportByte == 1) supportBit + 4 else supportBit
-                    val supported = (data[supportByte] and (1 shl supportBit)) != 0
+                val monitors = listOf(
+                    ReadinessMonitor("مراقبة الاختلال", null, 0, 1, 4),
+                    ReadinessMonitor("نظام الوقود", null, 0, 1, 5),
+                    ReadinessMonitor("المكونات الشاملة", null, 0, 1, 6),
+                    ReadinessMonitor("المحول الحفاز", 2, 0, 3, 0),
+                    ReadinessMonitor("المحول الحفاز المدفأ", 2, 1, 3, 1),
+                    ReadinessMonitor("نظام أبخرة الوقود", 2, 2, 3, 2),
+                    ReadinessMonitor("الهواء الثانوي", 2, 3, 3, 3),
+                    ReadinessMonitor("مكيف الهواء", 2, 4, 3, 4),
+                    ReadinessMonitor("حساس الأكسجين", 2, 5, 3, 5),
+                    ReadinessMonitor("سخان حساس الأكسجين", 2, 6, 3, 6),
+                    ReadinessMonitor("EGR / VVT", 2, 7, 3, 7)
+                )
+                val monitorDetails = monitors.map { monitor ->
+                    val supported = monitor.supportedByte?.let { byte ->
+                        (data[byte] and (1 shl monitor.supportedBit)) != 0
+                    } ?: true
                     if (!supported) {
-                        "$label: غير مدعوم"
+                        "${monitor.name}: غير مدعوم"
                     } else {
-                        val incompleteByte = if (supportByte == 1) 1 else 3
-                        val incomplete = (data[incompleteByte] and (1 shl incompleteBit)) != 0
-                        "$label: ${if (incomplete) "غير مكتمل" else "جاهز"}"
+                        val incomplete = (data[monitor.readyByte] and (1 shl monitor.readyBit)) != 0
+                        "${monitor.name}: ${if (incomplete) "غير مكتمل" else "جاهز"}"
                     }
                 }.joinToString("\n").ifBlank { "لم تُرجع الوحدة بيانات مراقبة مدعومة." }
-                "لمبة فحص المحرك: $mil\nعدد الأكواد المبلّغ عنها: $count\n\n$monitors"
+                "لمبة فحص المحرك: $mil\nعدد الأكواد المبلّغ عنها: $count\n\n$monitorDetails"
             }
             showResult("جاهزية الانبعاثات • Mode 01", detail)
         }
