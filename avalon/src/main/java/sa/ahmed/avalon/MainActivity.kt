@@ -46,6 +46,10 @@ class MainActivity : Activity() {
         OBD_PROTOCOL_DETECTED("تم اكتشاف بروتوكول OBD"),
         ECU_CONNECTED("استجاب كمبيوتر السيارة"),
         LIVE_DATA_AVAILABLE("البيانات الحية متاحة"),
+        ECU_NOT_RESPONDING("لا توجد استجابة ECU"),
+        ADAPTER_ERROR("خطأ في المحول"),
+        PROTOCOL_ERROR("خطأ في اكتشاف البروتوكول"),
+        CONNECTION_TIMEOUT("انتهت مهلة الاتصال"),
         CONNECTION_FAILED("فشل الاتصال")
     }
 
@@ -59,6 +63,12 @@ class MainActivity : Activity() {
         val coolant: String,
         val atfTemp1: String,
         val atfTemp2: String,
+        val shortFuelTrimB1: String,
+        val longFuelTrimB1: String,
+        val shortFuelTrimB2: String,
+        val longFuelTrimB2: String,
+        val oxygenSensor: String,
+        val ignitionTiming: String,
         val load: String,
         val throttle: String,
         val voltage: String,
@@ -81,7 +91,7 @@ class MainActivity : Activity() {
             "Toyota Avalon 2015",
             "2GR-FE • 3.5L V6",
             "عام",
-            "CAN 11-bit • ATSP6 • 2182/0142"
+            "CAN • auto ATSP0 • 2182/0142"
         ),
         VehicleProfile(
             "toyota-hilux-2015-gcc-27-petrol",
@@ -94,7 +104,7 @@ class MainActivity : Activity() {
 
     private val spp = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
     private val busy = AtomicBoolean(false)
-    private val commandLock = ReentrantLock(true)
+    private val commandQueueLock = ReentrantLock(true)
     private val logging = AtomicBoolean(false)
     private val logLock = Any()
     private val logRows = mutableListOf<String>()
@@ -105,10 +115,12 @@ class MainActivity : Activity() {
     @Volatile private var connected = false
     @Volatile private var bluetoothConnected = false
     @Volatile private var adapterInitialized = false
+    @Volatile private var adapterSupportsCanHeaders = false
     @Volatile private var obdProtocolDetected = false
     @Volatile private var liveDataAvailable = false
     @Volatile private var connectionStage = ConnectionStage.DISCONNECTED
     @Volatile private var detectedProtocol = "لم يُكتشف بعد"
+    @Volatile private var supportedPids: Set<Int> = emptySet()
     @Volatile private var lastCommand = "—"
     @Volatile private var lastResponse = "—"
     @Volatile private var connectionFailure = "لم يبدأ الاتصال"
@@ -140,6 +152,7 @@ class MainActivity : Activity() {
     private val navButtons = mutableListOf<TextView>()
     private val resultViews = mutableListOf<TextView>()
     private val operationButtons = mutableListOf<Button>()
+    private val canHeaderOperationButtons = mutableSetOf<Button>()
     private val metricViews = mutableMapOf<String, TextView>()
     private val metricTiles = mutableMapOf<String, View>()
     private val gaugeViews = mutableMapOf<String, AnalogGauge>()
@@ -207,6 +220,14 @@ class MainActivity : Activity() {
         layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
             bottomMargin = dp(14)
         }
+    }
+    val txHeaderProbe = command("ATSH7E0", 1800)
+    if (!isElmFailure(txHeaderProbe) && txHeaderProbe.contains("OK", ignoreCase = true)) {
+        val rxFilterProbe = command("ATCRA7E8", 1800)
+        val clearFilter = command("ATCRA", 1800)
+        adapterSupportsCanHeaders =
+            !isElmFailure(rxFilterProbe) && rxFilterProbe.contains("OK", ignoreCase = true) &&
+                !isElmFailure(clearFilter) && clearFilter.contains("OK", ignoreCase = true)
     }
 
     private fun actionButton(
@@ -331,7 +352,7 @@ class MainActivity : Activity() {
         )
         val secondGaugeRow = gaugeRow(
             gauge("throttle", "وضعية الخانق", "%", 0f, 100f, Color.rgb(239, 68, 68)),
-            gauge("voltage", "جهد النظام", "V", 9f, 16f, gold)
+            gauge("voltage", "جهد وحدة التحكم", "V", 9f, 16f, gold)
         )
         liveCard.addView(firstGaugeRow)
         liveCard.addView(secondGaugeRow)
@@ -339,14 +360,20 @@ class MainActivity : Activity() {
             setPadding(0, dp(12), 0, dp(2))
         })
         dashboardGrid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        metric("rpm", "سرعة المحرك", "RPM")
+        metric("rpm", "دورات المحرك", "RPM")
         metric("speed", "سرعة السيارة", "كم/س")
         metric("coolant", "حرارة المحرك", "°C")
         metric("atf1", "زيت القير — حساس 1", "°C")
         metric("atf2", "زيت القير — المحول", "°C")
+        metric("stftB1", "تصحيح وقود قصير B1", "%")
+        metric("ltftB1", "تصحيح وقود طويل B1", "%")
+        metric("stftB2", "تصحيح وقود قصير B2", "%")
+        metric("ltftB2", "تصحيح وقود طويل B2", "%")
+        metric("oxygen", "حساس الأكسجين B1S1", "V / %")
+        metric("ignition", "توقيت الإشعال", "°")
         metric("load", "حمل المحرك", "%")
         metric("throttle", "فتحة الخانق", "%")
-        metric("voltage", "جهد البطارية", "V")
+        metric("voltage", "جهد وحدة التحكم", "V")
         metric("fuelPressure", "ضغط الوقود", "kPa")
         metric("intakeTemp", "حرارة هواء السحب", "°C")
         metric("maf", "تدفق الهواء MAF", "g/s")
@@ -400,15 +427,20 @@ class MainActivity : Activity() {
 
         val dtcCard = card()
         dtcCard.addView(text("الأكواد والأعطال", 15f, white, true))
-        addOperationButton(dtcCard, "فحص الأكواد المخزنة", true) { readCodes() }
+        addOperationButton(dtcCard, "فحص الأكواد المخزنة", true, requiresCanHeader = true) {
+            readCodes()
+        }
         addOperationPair(
             dtcCard,
             "الأكواد المعلّقة",
             { readDtcMode("07", "47", "الأكواد المعلّقة") },
             "الأكواد الدائمة",
-            { readDtcMode("0A", "4A", "الأكواد الدائمة") }
+            { readDtcMode("0A", "4A", "الأكواد الدائمة") },
+            requiresCanHeader = true
         )
-        addOperationButton(dtcCard, "مسح أكواد المحرك", false) { confirmClear() }
+        addOperationButton(dtcCard, "مسح أكواد المحرك", false, requiresCanHeader = true) {
+            confirmClear()
+        }
         if (selectedVehicle.id == "toyota-avalon-2015") {
             dtcCard.addView(text("Toyota Enhanced DTC • قراءة فقط", 12f, mint, true).apply {
                 setPadding(0, dp(10), 0, dp(3))
@@ -418,14 +450,16 @@ class MainActivity : Activity() {
                 "المحرك 7E0",
                 { readEnhancedDtc("ECM • المحرك", "7E0", "7E8", "1902AF") },
                 "ABS / VSC",
-                { readEnhancedDtc("ABS / VSC", "7B0", "7B8", "1902FF") }
+                { readEnhancedDtc("ABS / VSC", "7B0", "7B8", "1902FF") },
+                requiresCanHeader = true
             )
             addOperationPair(
                 dtcCard,
                 "SRS • الوسائد",
                 { readEnhancedDtc("SRS • الوسائد", "780", "788", "1902FF") },
                 "المكيف",
-                { readEnhancedDtc("نظام التكييف", "7C4", "7CC", "1902FF") }
+                { readEnhancedDtc("نظام التكييف", "7C4", "7CC", "1902FF") },
+                requiresCanHeader = true
             )
         }
         page.addView(dtcCard)
@@ -451,15 +485,31 @@ class MainActivity : Activity() {
         val systems = card()
         systems.addView(text("تغطية الأنظمة", 15f, white, true))
         systems.addView(text(
-            "التغطية محدودة بما يدعمه المحول وأوامر OBD-II القياسية.",
+            "اكتشاف ECU يقتصر على الاستجابات الفعلية والعناوين الموثقة لهذا الملف.",
             11f,
             muted
         ))
+        if (selectedVehicle.id == "toyota-avalon-2015") {
+            addOperationButton(
+                systems,
+                "اكتشاف الوحدات ذات العناوين الموثقة",
+                false,
+                requiresCanHeader = true
+            ) {
+                discoverKnownEcus()
+            }
+            systems.addView(text(
+                "المتاح للتحقق: ECM عبر 7E0/7E8، ABS/VSC وSRS والتكييف بالعناوين المدخلة. " +
+                    "لن يُرسل أي طلب لوحدة لا يتوفر لها عنوان موثق.",
+                11f,
+                muted
+            ))
+        }
         systemRow(systems, "ECM • المحرك والانبعاثات", "مدعوم قياسيًا", mint)
-        systemRow(systems, "ECT • ناقل الحركة", "غير متاح عبر هذا المسار", muted)
-        systemRow(systems, "ABS / VSC • الفرامل والثبات", "غير مدعوم", muted)
-        systemRow(systems, "SRS • الوسائد الهوائية", "غير مدعوم", muted)
-        systemRow(systems, "Body / A-C • البودي والمكيف", "غير مدعوم", muted)
+        systemRow(systems, "ECT • ناقل الحركة", "العنوان غير موثق", muted)
+        systemRow(systems, "ABS / VSC • الفرامل والثبات", "يتطلب تحقق استجابة", muted)
+        systemRow(systems, "SRS • الوسائد الهوائية", "يتطلب تحقق استجابة", muted)
+        systemRow(systems, "Body / A-C • البودي والمكيف", "المكيف فقط: يتطلب تحقق", muted)
         page.addView(systems)
 
         page.addView(resultPanel())
@@ -626,6 +676,10 @@ class MainActivity : Activity() {
                     ConnectionStage.OBD_PROTOCOL_DETECTED,
                     ConnectionStage.ADAPTER_INITIALIZED -> mint
                     ConnectionStage.CONNECTION_FAILED -> Color.rgb(255, 125, 125)
+                    ConnectionStage.ECU_NOT_RESPONDING,
+                    ConnectionStage.ADAPTER_ERROR,
+                    ConnectionStage.PROTOCOL_ERROR,
+                    ConnectionStage.CONNECTION_TIMEOUT -> Color.rgb(255, 125, 125)
                     ConnectionStage.BLUETOOTH_CONNECTED -> Color.rgb(255, 193, 103)
                     ConnectionStage.DISCONNECTED -> Color.rgb(255, 193, 103)
                 }
@@ -635,11 +689,19 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun recordRawExchange(command: String, response: String) {
+    private fun recordRawExchange(
+        command: String,
+        response: String,
+        elapsedMs: Long = 0,
+        promptReceived: Boolean = false
+    ) {
         lastCommand = command
         lastResponse = response.ifBlank { "(لا يوجد رد)" }
         synchronized(rawConnectionLog) {
-            rawConnectionLog.addLast("[${timeNow()}] > $command\n${lastResponse.trim()}")
+            rawConnectionLog.addLast(
+                "[${timeNow()} • ${elapsedMs}ms] > $command\n" +
+                    "${lastResponse.trim()}${if (promptReceived) "\n[ELM prompt >]" else ""}"
+            )
             while (rawConnectionLog.size > 30) rawConnectionLog.removeFirst()
         }
         if (::connectionDiagnostics.isInitialized) {
@@ -653,9 +715,17 @@ class MainActivity : Activity() {
             "الحالة: ${connectionStage.label}",
             "Bluetooth: ${if (bluetoothConnected) "متصل" else "غير متصل"}",
             "تهيئة ELM327: ${if (adapterInitialized) "مكتملة" else "غير مكتملة"}",
+            "رؤوس CAN/مرشح الرد: ${
+                if (adapterSupportsCanHeaders) "متاحة" else "غير متاحة أو لم تُثبت"
+            }",
             "بروتوكول OBD: ${if (obdProtocolDetected) detectedProtocol else "لم يُكتشف"}",
             "استجابة ECU: ${if (connected) "تم التحقق من Mode 01 PID 00" else "غير متصلة"}",
             "بيانات حية: ${if (liveDataAvailable) "استجابة PID صالحة" else "لم تُتحقق بعد"}",
+            "PIDs التي أعلن ECU دعمها: ${
+                supportedPids.sorted().joinToString(", ") { "%02X".format(Locale.US, it) }
+                    .ifBlank { "لم تُكتشف" }
+            }",
+            "التحقق من PID يسبق القراءة؛ NO DATA/الرد غير الصحيح لا يُحسب نجاحًا.",
             "محاولات الاتصال: $connectionAttempts",
             "آخر أمر: $lastCommand",
             "آخر رد خام: ${lastResponse.trim().ifBlank { "—" }}",
@@ -672,7 +742,8 @@ class MainActivity : Activity() {
         firstLabel: String,
         firstAction: () -> Unit,
         secondLabel: String,
-        secondAction: () -> Unit
+        secondAction: () -> Unit,
+        requiresCanHeader: Boolean = false
     ) {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -682,6 +753,7 @@ class MainActivity : Activity() {
             .forEachIndexed { index, (label, action) ->
                 val button = actionButton(label, false, action).also {
                     operationButtons.add(it)
+                    if (requiresCanHeader) canHeaderOperationButtons.add(it)
                     it.layoutParams = LinearLayout.LayoutParams(0, dp(50), 1f).apply {
                         topMargin = dp(7)
                         if (index == 0) marginEnd = dp(5) else marginStart = dp(5)
@@ -936,10 +1008,12 @@ class MainActivity : Activity() {
         parent: LinearLayout,
         label: String,
         primary: Boolean = false,
+        requiresCanHeader: Boolean = false,
         action: () -> Unit
     ) {
         val button = actionButton(label, primary, action)
         operationButtons.add(button)
+        if (requiresCanHeader) canHeaderOperationButtons.add(button)
         parent.addView(button)
     }
 
@@ -1127,9 +1201,11 @@ class MainActivity : Activity() {
         connected = false
         bluetoothConnected = false
         adapterInitialized = false
+        adapterSupportsCanHeaders = false
         obdProtocolDetected = false
         liveDataAvailable = false
         detectedProtocol = "لم يُكتشف بعد"
+        supportedPids = emptySet()
         connectionFailure = "جارٍ بدء الاتصال"
         connectionAttempts = 0
         synchronized(rawConnectionLog) { rawConnectionLog.clear() }
@@ -1152,19 +1228,20 @@ class MainActivity : Activity() {
                         bluetoothConnected = true
                         setConnectionStage(ConnectionStage.BLUETOOTH_CONNECTED)
 
-                        initializeElm()
+                        initializeElm(if (attempt == 1) "0" else "6")
                         adapterInitialized = true
                         setConnectionStage(ConnectionStage.ADAPTER_INITIALIZED)
 
-                        val supportedPids = command("0100", 5000)
-                        val pid00 = pidBytes(supportedPids, 0x00, 4)
+                        val supportedResponse = command("0100", 5000)
+                        val pid00 = pidBytes(supportedResponse, 0x00, 4)
                         if (pid00 == null) {
                             throw IOException(
                                 "المحول مهيأ لكن لم تصل استجابة ECU صحيحة لـ 0100: " +
-                                    supportedPids.trim()
+                                    supportedResponse.trim()
                             )
                         }
 
+                        discoverSupportedPids(supportedResponse)
                         val protocolName = command("ATDP", 2500).trim()
                         val protocolNumber = command("ATDPN", 2500).trim()
                         if (isElmFailure(protocolName) || isElmFailure(protocolNumber) ||
@@ -1176,15 +1253,21 @@ class MainActivity : Activity() {
                                     protocolNumber.ifBlank { "بدون رد" }
                             )
                         }
-                        detectedProtocol = "$protocolName (ATDPN $protocolNumber)"
+                        detectedProtocol =
+                            "$protocolName • ${describeProtocol(protocolNumber)} (ATDPN $protocolNumber)"
                         obdProtocolDetected = true
                         setConnectionStage(ConnectionStage.OBD_PROTOCOL_DETECTED)
 
                         connected = true
                         setConnectionStage(ConnectionStage.ECU_CONNECTED)
-                        val rpmOk = probePid("010C", 0x0C, 2)
-                        val speedOk = probePid("010D", 0x0D, 1)
-                        val coolantOk = probePid("0105", 0x05, 1)
+                        val rpmOk = probeSupportedPid("010C", 0x0C, 2)
+                        val speedOk = probeSupportedPid("010D", 0x0D, 1)
+                        val coolantOk = probeSupportedPid("0105", 0x05, 1)
+                        probeSupportedPid("0101", 0x01, 4)
+                        probeSupportedPid("010F", 0x0F, 1)
+                        probeSupportedPid("0110", 0x10, 2)
+                        probeSupportedPid("0111", 0x11, 1)
+                        if (0x42 in supportedPids) probeSupportedPid("0142", 0x42, 2)
                         liveDataAvailable = rpmOk || speedOk || coolantOk
                         if (automatic) automaticReconnectUsed = true
                         val unavailableTests = buildList {
@@ -1224,6 +1307,7 @@ class MainActivity : Activity() {
                         connected = false
                         bluetoothConnected = false
                         adapterInitialized = false
+                        adapterSupportsCanHeaders = false
                         obdProtocolDetected = false
                         liveDataAvailable = false
                         socket = null
@@ -1237,7 +1321,18 @@ class MainActivity : Activity() {
             } finally {
                 val message = lastError?.message ?: "تعذر فتح اتصال Bluetooth."
                 connectionFailure = message
-                if (!connected) setConnectionStage(ConnectionStage.CONNECTION_FAILED, message)
+                if (!connected) {
+                    val failedStage = when {
+                        message.contains("مهلة", ignoreCase = true) ->
+                            ConnectionStage.CONNECTION_TIMEOUT
+                        message.contains("بروتوكول", ignoreCase = true) ->
+                            ConnectionStage.PROTOCOL_ERROR
+                        message.contains("تهيئة ELM", ignoreCase = true) ->
+                            ConnectionStage.ADAPTER_ERROR
+                        else -> ConnectionStage.ECU_NOT_RESPONDING
+                    }
+                    setConnectionStage(failedStage, message)
+                }
                 if (!connected) {
                     runOnUiThread {
                         showResult(
@@ -1262,9 +1357,11 @@ class MainActivity : Activity() {
             connected = false
             bluetoothConnected = false
             adapterInitialized = false
+            adapterSupportsCanHeaders = false
             obdProtocolDetected = false
             liveDataAvailable = false
             detectedProtocol = "لم يُكتشف بعد"
+            supportedPids = emptySet()
             connectionFailure = "تم قطع الاتصال يدويًا"
             socket = null
             input = null
@@ -1275,22 +1372,49 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun initializeElm() {
-        val initProtocol = if (selectedVehicle.id == "toyota-avalon-2015") "ATSP6" else "ATSP0"
-        val initCommands = listOf("ATZ", "ATE0", "ATL0", "ATS0", "ATH1", initProtocol)
+    private fun initializeElm(protocolPreset: String) {
+        val initCommands = listOf(
+            "ATZ", "ATE0", "ATL0", "ATS0", "ATH1",
+            "ATAT2", "ATST64", "ATSP$protocolPreset", "ATDP", "ATDPN"
+        )
         initCommands.forEachIndexed { index, cmd ->
             val response = command(cmd, if (index == 0) 5000 else 2000)
-            if (isElmFailure(response) || response.isBlank()) {
+            val protocolStatusQuery = cmd == "ATDP" || cmd == "ATDPN"
+            val searchingBeforeFirstEcuRequest =
+                protocolStatusQuery &&
+                    ElmResponseParser.classify(response) == ElmResponseStatus.SEARCHING
+            if ((ElmResponseParser.isElmFailure(response) && !searchingBeforeFirstEcuRequest) ||
+                response.isBlank()
+            ) {
                 throw IOException("فشل تهيئة ELM327 عند $cmd: ${response.ifBlank { "بدون رد" }}")
             }
-            if (cmd != "ATZ" && !response.contains("OK", ignoreCase = true)) {
+            if (cmd in setOf("ATE0", "ATL0", "ATS0", "ATH1", "ATAT2", "ATST64", "ATSP0") &&
+                !response.contains("OK", ignoreCase = true)
+            ) {
                 throw IOException("لم يؤكد المحول الأمر $cmd: ${response.trim()}")
             }
         }
     }
 
-    private fun probePid(cmd: String, pid: Int, byteCount: Int): Boolean =
-        pidBytes(command(cmd, 2500), pid, byteCount) != null
+    private fun discoverSupportedPids(initialResponse: String) {
+        val discovered = mutableSetOf<Int>()
+        var base = 0x00
+        var response = initialResponse
+        while (true) {
+            val supported = ElmResponseParser.supportedPids(response, base) ?: break
+            discovered.addAll(supported)
+            val nextBase = base + 0x20
+            if (nextBase !in supported) break
+            response = command("%02X%02X".format(Locale.US, 0x01, nextBase), 3000)
+            base = nextBase
+        }
+        supportedPids = discovered
+    }
+
+    private fun probeSupportedPid(cmd: String, pid: Int, byteCount: Int): Boolean {
+        if (pid !in supportedPids) return false
+        return pidBytes(command(cmd, 2500), pid, byteCount) != null
+    }
 
     private fun markConnectionLost(reason: String) {
         connected = false
@@ -1311,28 +1435,27 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun isElmFailure(raw: String): Boolean {
-        val response = raw.uppercase(Locale.US)
-        return listOf(
-            "UNABLE TO CONNECT",
-            "CAN ERROR",
-            "BUS ERROR",
-            "BUS INIT: ERROR",
-            "STOPPED",
-            "NO DATA",
-            "?"
-        ).any(response::contains)
-    }
+    private fun isElmFailure(raw: String): Boolean = ElmResponseParser.isElmFailure(raw)
+
+    private fun describeProtocol(protocolNumber: String): String =
+        when (protocolNumber.uppercase(Locale.US).removePrefix("A")) {
+            "6" -> "ISO 15765-4 CAN 11-bit / 500 kbit/s"
+            "7" -> "ISO 15765-4 CAN 29-bit / 500 kbit/s"
+            "8" -> "ISO 15765-4 CAN 11-bit / 250 kbit/s"
+            "9" -> "ISO 15765-4 CAN 29-bit / 250 kbit/s"
+            else -> "بروتوكول تم اكتشافه تلقائيًا"
+        }
 
     @Throws(IOException::class, InterruptedException::class)
     private fun command(cmd: String): String = command(cmd, 3000)
 
     @Throws(IOException::class, InterruptedException::class)
-    private fun command(cmd: String, timeoutMs: Int): String = commandLock.withLock {
+    private fun command(cmd: String, timeoutMs: Int): String = commandQueueLock.withLock {
         val out = output ?: throw IOException("محول Bluetooth غير متصل.")
         val inp = input ?: throw IOException("محول Bluetooth غير متصل.")
         val command = cmd.trim().uppercase(Locale.US)
         val response = StringBuilder()
+        val startedAt = System.nanoTime()
         try {
             out.write((command + "\r").toByteArray(Charsets.US_ASCII))
             out.flush()
@@ -1358,10 +1481,12 @@ class MainActivity : Activity() {
                     "انتهت مهلة الأمر $command. الرد الجزئي: ${raw.trim().ifBlank { "بدون رد" }}"
                 )
             }
-            recordRawExchange(command, raw)
+            val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000
+            recordRawExchange(command, raw, elapsedMs, promptReceived)
             raw
         } catch (error: Exception) {
-            recordRawExchange(command, response.toString() + "\n[${error.message}]")
+            val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000
+            recordRawExchange(command, response.toString() + "\n[${error.message}]", elapsedMs)
             throw error
         }
     }
@@ -1419,14 +1544,17 @@ class MainActivity : Activity() {
         if (::vehicleSpinner.isInitialized) vehicleSpinner.isEnabled = available && !bluetoothConnected
         connectButton.isEnabled = available && !bluetoothConnected
         disconnectButton.isEnabled = available && bluetoothConnected
-        operationButtons.forEach { it.isEnabled = available && connected }
+        operationButtons.forEach { button ->
+            button.isEnabled = available && connected &&
+                (button !in canHeaderOperationButtons || adapterSupportsCanHeaders)
+            button.alpha = if (button.isEnabled) 1f else 0.5f
+        }
         loggingButton.isEnabled = connected && (!busy.get() || logging.get())
         exportButton.isEnabled = !busy.get() && synchronized(logLock) { logRows.size > 1 }
         val alpha = if (available) 1f else 0.5f
         refreshButton.alpha = alpha
         connectButton.alpha = alpha
         disconnectButton.alpha = alpha
-        operationButtons.forEach { it.alpha = alpha }
         loggingButton.alpha = if (loggingButton.isEnabled) 1f else 0.5f
         exportButton.alpha = if (exportButton.isEnabled) 1f else 0.5f
     }
@@ -1439,19 +1567,18 @@ class MainActivity : Activity() {
     }
 
     private fun readLiveValues(): LiveValues {
-        val rpmRaw = fastCommand("010C")
-        val rpmData = pidBytes(rpmRaw, 0x0C, 2)
+        val rpmData = readSupportedPid(0x0C, 2)
         val rpm = rpmData
             ?.let { ((it[0] * 256 + it[1]) / 4).toString() } ?: "غير متاح"
-        val speedRaw = fastCommand("010D")
-        val speedData = pidBytes(speedRaw, 0x0D, 1)
+        val speedData = readSupportedPid(0x0D, 1)
         val speed = speedData
             ?.firstOrNull()?.toString() ?: "غير متاح"
-        val coolantRaw = fastCommand("0105")
-        val coolantData = pidBytes(coolantRaw, 0x05, 1)
+        val coolantData = readSupportedPid(0x05, 1)
         val coolant = coolantData
             ?.firstOrNull()?.minus(40)?.toString() ?: "غير متاح"
-        val atfData = if (selectedVehicle.id == "toyota-avalon-2015") {
+        val atfData = if (
+            selectedVehicle.id == "toyota-avalon-2015" && adapterSupportsCanHeaders
+        ) {
             enhancedPidBytes(enhancedHeaderCommand("7E0", "2182"), "6182", 4)
         } else {
             null
@@ -1462,21 +1589,38 @@ class MainActivity : Activity() {
         val atfTemp2 = atfData?.let {
             "%.1f".format(Locale.US, (((it[2] * 256) + it[3]) * 0.01) - 40.0)
         } ?: "غير متاح"
-        val load = pidBytes(fastCommand("0104"), 0x04, 1)
+        val shortFuelTrimB1 = readSupportedPid(0x06, 1)?.firstOrNull()
+            ?.let(::fuelTrimPercent) ?: "غير متاح"
+        val longFuelTrimB1 = readSupportedPid(0x07, 1)?.firstOrNull()
+            ?.let(::fuelTrimPercent) ?: "غير متاح"
+        val shortFuelTrimB2 = readSupportedPid(0x08, 1)?.firstOrNull()
+            ?.let(::fuelTrimPercent) ?: "غير متاح"
+        val longFuelTrimB2 = readSupportedPid(0x09, 1)?.firstOrNull()
+            ?.let(::fuelTrimPercent) ?: "غير متاح"
+        val oxygenBytes = readSupportedPid(0x14, 2)
+        val oxygenSensor = oxygenBytes?.let {
+            "%.3f V / %.1f%%".format(
+                Locale.US,
+                it[0] * 0.005,
+                fuelTrimPercent(it[1]).toDouble()
+            )
+        } ?: "غير متاح"
+        val ignitionTiming = readSupportedPid(0x0E, 1)
+            ?.firstOrNull()?.let { "%.1f".format(Locale.US, it / 2.0 - 64.0) } ?: "غير متاح"
+        val load = readSupportedPid(0x04, 1)
             ?.firstOrNull()?.let { "%d".format(Locale.US, it * 100 / 255) } ?: "غير متاح"
-        val throttle = pidBytes(fastCommand("0111"), 0x11, 1)
+        val throttle = readSupportedPid(0x11, 1)
             ?.firstOrNull()?.let { "%d".format(Locale.US, it * 100 / 255) } ?: "غير متاح"
-        val maf = pidBytes(fastCommand("0110"), 0x10, 2)
+        val maf = readSupportedPid(0x10, 2)
             ?.let { "%.2f".format(Locale.US, (it[0] * 256 + it[1]) / 100.0) }
             ?: "غير متاح"
-        val fuelPressure = pidBytes(fastCommand("010A"), 0x0A, 1)
+        val fuelPressure = readSupportedPid(0x0A, 1)
             ?.firstOrNull()?.let { (it * 3).toString() } ?: "غير متاح"
-        val intakeTemp = pidBytes(fastCommand("010F"), 0x0F, 1)
+        val intakeTemp = readSupportedPid(0x0F, 1)
             ?.firstOrNull()?.minus(40)?.toString() ?: "غير متاح"
-        val battery = pidBytes(fastCommand("0142"), 0x42, 2)
+        val battery = readSupportedPid(0x42, 2)
             ?.let { "%.2f".format(Locale.US, (it[0] * 256 + it[1]) / 1000.0) }
-        val voltage = battery ?: Regex("""\d+(?:\.\d+)?""")
-            .find(fastCommand("ATRV"))?.value ?: "غير متاح"
+        val voltage = battery ?: "غير متاح"
         liveDataAvailable = rpmData != null || speedData != null || coolantData != null
         if (liveDataAvailable) {
             connectionFailure = "لا يوجد"
@@ -1493,6 +1637,12 @@ class MainActivity : Activity() {
             coolant,
             atfTemp1,
             atfTemp2,
+            shortFuelTrimB1,
+            longFuelTrimB1,
+            shortFuelTrimB2,
+            longFuelTrimB2,
+            oxygenSensor,
+            ignitionTiming,
             load,
             throttle,
             voltage,
@@ -1501,6 +1651,15 @@ class MainActivity : Activity() {
             maf
         )
     }
+
+    private fun readSupportedPid(pid: Int, byteCount: Int): List<Int>? {
+        if (pid !in supportedPids) return null
+        val command = "01%02X".format(Locale.US, pid)
+        return pidBytes(fastCommand(command), pid, byteCount)
+    }
+
+    private fun fuelTrimPercent(value: Int): String =
+        "%.1f".format(Locale.US, value * 100.0 / 128.0 - 100.0)
 
     private fun fastCommand(cmd: String): String =
         if (!connected) {
@@ -1529,6 +1688,12 @@ class MainActivity : Activity() {
         metricViews["coolant"]?.text = values.coolant
         metricViews["atf1"]?.text = values.atfTemp1
         metricViews["atf2"]?.text = values.atfTemp2
+        metricViews["stftB1"]?.text = values.shortFuelTrimB1
+        metricViews["ltftB1"]?.text = values.longFuelTrimB1
+        metricViews["stftB2"]?.text = values.shortFuelTrimB2
+        metricViews["ltftB2"]?.text = values.longFuelTrimB2
+        metricViews["oxygen"]?.text = values.oxygenSensor
+        metricViews["ignition"]?.text = values.ignitionTiming
         metricViews["load"]?.text = values.load
         metricViews["throttle"]?.text = values.throttle
         metricViews["voltage"]?.text = values.voltage
@@ -1549,12 +1714,18 @@ class MainActivity : Activity() {
             "حرارة سائل التبريد: ${values.coolant} °C\n" +
             "حرارة زيت القير (حساس 1): ${values.atfTemp1} °C\n" +
             "حرارة زيت القير (حساس المحول): ${values.atfTemp2} °C\n" +
+            "تصحيح الوقود قصير B1: ${values.shortFuelTrimB1}%\n" +
+            "تصحيح الوقود طويل B1: ${values.longFuelTrimB1}%\n" +
+            "تصحيح الوقود قصير B2: ${values.shortFuelTrimB2}%\n" +
+            "تصحيح الوقود طويل B2: ${values.longFuelTrimB2}%\n" +
+            "الأكسجين B1S1: ${values.oxygenSensor}\n" +
+            "توقيت الإشعال: ${values.ignitionTiming}°\n" +
             "حرارة هواء السحب: ${values.intakeTemp} °C\n" +
             "تدفق الهواء MAF: ${values.maf} g/s\n" +
             "ضغط الوقود (PID 0A): ${values.fuelPressure} kPa\n" +
             "حمل المحرك: ${values.load}%\n" +
             "فتحة الخانق: ${values.throttle}%\n" +
-            "جهد النظام: ${values.voltage} V"
+            "جهد وحدة التحكم (PID 42): ${values.voltage} V"
 
     private fun toggleLogging() {
         if (logging.get()) {
@@ -1571,7 +1742,12 @@ class MainActivity : Activity() {
         logging.set(true)
         synchronized(logLock) {
             if (logRows.isEmpty()) {
-                logRows.add("timestamp,rpm,obd_speed_kmh,gps_speed_kmh,coolant_c,atf1_c,atf2_c,intake_c,maf_g_s,fuel_pressure_kpa,engine_load_pct,throttle_pct,voltage_v")
+                logRows.add(
+                    "timestamp,rpm,obd_speed_kmh,gps_speed_kmh,coolant_c,atf1_c,atf2_c," +
+                        "stft_b1_pct,ltft_b1_pct,stft_b2_pct,ltft_b2_pct,oxygen_b1s1," +
+                        "ignition_timing_deg,intake_c,maf_g_s,fuel_pressure_kpa," +
+                        "engine_load_pct,throttle_pct,control_module_voltage_v"
+                )
             }
         }
         loggingButton.text = "إيقاف تسجيل البيانات"
@@ -1591,6 +1767,12 @@ class MainActivity : Activity() {
                         values.coolant,
                         values.atfTemp1,
                         values.atfTemp2,
+                        values.shortFuelTrimB1,
+                        values.longFuelTrimB1,
+                        values.shortFuelTrimB2,
+                        values.longFuelTrimB2,
+                        values.oxygenSensor,
+                        values.ignitionTiming,
                         values.intakeTemp,
                         values.maf,
                         values.fuelPressure,
@@ -1665,57 +1847,98 @@ class MainActivity : Activity() {
     }
 
     private fun pidBytes(raw: String, pid: Int, count: Int): List<Int>? {
-        val compact = raw.uppercase().replace(Regex("[^0-9A-F]"), "")
         val marker = "41" + pid.toString(16).uppercase().padStart(2, '0')
-        val start = compact.indexOf(marker)
-        val dataStart = start + marker.length
-        if (start < 0 || compact.length < dataStart + count * 2) return null
-        return try {
-            (0 until count).map { offset ->
-                compact.substring(dataStart + offset * 2, dataStart + offset * 2 + 2).toInt(16)
-            }
-        } catch (_: NumberFormatException) {
-            null
-        }
+        return ElmResponseParser.responseBytes(raw, marker, count)
     }
 
     private fun enhancedPidBytes(raw: String, marker: String, count: Int): List<Int>? {
-        val compact = raw.uppercase().replace(Regex("[^0-9A-F]"), "")
-        val start = compact.indexOf(marker)
-        val dataStart = start + marker.length
-        if (start < 0 || compact.length < dataStart + count * 2) return null
-        return try {
-            (0 until count).map { offset ->
-                compact.substring(dataStart + offset * 2, dataStart + offset * 2 + 2).toInt(16)
-            }
-        } catch (_: NumberFormatException) {
-            null
-        }
+        return ElmResponseParser.responseBytes(raw, marker, count)
     }
 
     private fun enhancedHeaderCommand(header: String, commandText: String): String =
-        try {
-            command("ATSH$header", 1800)
-            command(commandText, 2500).also {
-                command("ATSH7E0", 1800)
-            }
-        } catch (error: Exception) {
-            try {
-                command("ATSH7E0", 1800)
-            } catch (_: Exception) {
-            }
-            if (error is java.net.SocketTimeoutException || error is IOException) {
-                markConnectionLost(error.message ?: "انقطع رد المحول أثناء قراءة PID معزز.")
-            }
-            "TIMEOUT: ${error.message ?: "تعذر استلام رد"}"
+        withCanTarget(header, null) { command(commandText, 2500) }
+
+    private fun withCanTarget(
+        txHeader: String,
+        rxFilter: String?,
+        request: () -> String
+    ): String {
+        val txSetup = command("ATSH$txHeader", 1800)
+        if (isElmFailure(txSetup) || !txSetup.contains("OK", ignoreCase = true)) {
+            throw IOException("تعذر تهيئة CAN TX $txHeader: ${txSetup.trim()}")
         }
+        if (rxFilter != null) {
+            val rxSetup = command("ATCRA$rxFilter", 1800)
+            if (isElmFailure(rxSetup) || !rxSetup.contains("OK", ignoreCase = true)) {
+                try {
+                    command("ATSH7E0", 1800)
+                } finally {
+                    command("ATCRA", 1800)
+                }
+                throw IOException("تعذر تهيئة CAN RX $rxFilter: ${rxSetup.trim()}")
+            }
+        }
+
+        var requestCompleted = false
+        try {
+            return request().also { requestCompleted = true }
+        } catch (error: IOException) {
+            markConnectionLost(error.message ?: "انقطع اتصال المحول أثناء الأمر.")
+            throw error
+        } finally {
+            if (requestCompleted) {
+                val txReset = command("ATSH7E0", 1800)
+                val rxReset = command("ATCRA", 1800)
+                if (isElmFailure(txReset) || isElmFailure(rxReset) ||
+                    !txReset.contains("OK", ignoreCase = true) ||
+                    !rxReset.contains("OK", ignoreCase = true)
+                ) {
+                    throw IOException("تعذر استعادة إعدادات CAN الافتراضية للمحرك.")
+                }
+            }
+        }
+    }
+
+    private fun discoverKnownEcus() {
+        if (selectedVehicle.id != "toyota-avalon-2015") {
+            showResult("اكتشاف ECU", "لا توجد عناوين وحدات موثقة للملف المحدد.")
+            return
+        }
+        val targets = listOf(
+            KnownEcuTarget("ECM", "وحدة المحرك", "7E0", "7E8", "0100")
+        ) + ToyotaAvalon2015Targets.userProvidedAddresses
+        runOperation("اكتشاف الوحدات", {
+            val findings = targets.map { target ->
+                val raw = withCanTarget(target.txHeader, target.rxHeader) {
+                    command(target.readCommand, 5000)
+                }
+                val normalized = raw.uppercase().filter { it in '0'..'9' || it in 'A'..'F' }
+                val hasExpectedHeader = normalized.contains(target.rxHeader)
+                val isPositiveOrNegativeUds = "59" in normalized || "7F" in normalized
+                val isEnginePid = target.id == "ECM" &&
+                    ElmResponseParser.responseBytes(raw, "4100", 4) != null
+                val responded = hasExpectedHeader && (isPositiveOrNegativeUds || isEnginePid)
+                "${target.nameAr} (${target.txHeader}/${target.rxHeader}): " +
+                    "${if (responded) "استجابة ECU فعلية" else "لم يتم التحقق"}\n" +
+                    "الأمر: ${target.readCommand}\nالرد الخام: ${raw.trim().ifBlank { "بدون رد" }}"
+            }
+            val notProbed =
+                "ECT/القير، EPS، BCM، Body، Smart Key، Immobilizer، TPMS، Meter، Gateway: " +
+                    "لم تُفحص؛ لا تتوفر عناوين موثقة لهذا الملف."
+            (findings + notProbed).joinToString("\n\n")
+        }) { result ->
+            showResult("اكتشاف الوحدات • عناوين موثقة فقط", result)
+        }
+    }
 
     private fun readCodes() {
         readDtcMode("03", "43", "الأكواد المخزنة")
     }
 
     private fun readDtcMode(mode: String, positiveResponse: String, title: String) {
-        runOperation("قراءة $title", { command(mode, 5000) }) { raw ->
+        runOperation("قراءة $title", {
+            withCanTarget("7DF", "7E8") { command(mode, 5000) }
+        }) { raw ->
             val codes = decodeDtc(raw, positiveResponse)
             val detail = when {
                 codes == null -> "الاستجابة:\n$raw"
@@ -1734,17 +1957,7 @@ class MainActivity : Activity() {
             return
         }
         runOperation("قراءة $name", {
-            command("ATSH$txHeader", 1800)
-            command("ATCRA$rxHeader", 1800)
-            try {
-                command(readCommand, 5000)
-            } finally {
-                try {
-                    command("ATSH7E0", 1800)
-                    command("ATCRA", 1800)
-                } catch (_: Exception) {
-                }
-            }
+            withCanTarget(txHeader, rxHeader) { command(readCommand, 5000) }
         }) { raw ->
             val codes = decodeEnhancedDtc(raw)
             val detail = when {
@@ -1761,17 +1974,13 @@ class MainActivity : Activity() {
         val start = compact.indexOf("5902")
         if (start < 0) return null
         val payload = compact.substring(start + 4)
+        if (payload.length < 2) return emptyList()
         val codes = linkedSetOf<String>()
-        var index = 0
-        while (index + 6 <= payload.length) {
-            val candidate = payload.substring(index, index + 6)
-            if (
-                candidate.all { it in '0'..'9' || it in 'A'..'F' } &&
-                candidate != "000000"
-            ) {
-                codes.add(candidate.chunked(2).joinToString("-"))
-            }
-            index += 6
+        var index = 2
+        while (index + 8 <= payload.length) {
+            val dtc = payload.substring(index, index + 6)
+            if (dtc != "000000") codes.add(dtc.chunked(2).joinToString("-"))
+            index += 8
         }
         return codes.toList()
     }
@@ -1934,6 +2143,10 @@ class MainActivity : Activity() {
     }
 
     private fun readReadiness() {
+        if (0x01 !in supportedPids) {
+            showResult("جاهزية الانبعاثات", "ECU لم يعلن دعم Mode 01 PID 01؛ لم يُرسل الطلب.")
+            return
+        }
         runOperation("فحص الجاهزية", { command("0101") }) { raw ->
             val data = pidBytes(raw, 0x01, 4)
             val detail = if (data == null) {
@@ -2011,7 +2224,9 @@ class MainActivity : Activity() {
             )
             .setNegativeButton("إلغاء", null)
             .setPositiveButton("مسح الأكواد") { _, _ ->
-                runOperation("مسح الأكواد", { command("04") }) { raw ->
+                runOperation("مسح الأكواد", {
+                    withCanTarget("7DF", "7E8") { command("04") }
+                }) { raw ->
                     showResult("استجابة المسح • Mode 04", raw)
                 }
             }
