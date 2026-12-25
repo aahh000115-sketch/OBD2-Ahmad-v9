@@ -1,0 +1,95 @@
+{
+  "vehicle": "2015 Toyota Avalon (XX40)",
+  "engine": "2GR-FE 3.5L V6",
+  "transmission": "U660E 6-Speed Automatic",
+  "protocol": {
+    "value": "ISO 15765-4 CAN (11-bit ID, 500 kbaud)",
+    "status": "user-provided-unverified"
+  },
+  "elmInit": {
+    "recommendedAutomatic": ["ATZ", "ATE0", "ATL0", "ATS0", "ATH1", "ATAT2", "ATST64", "ATSP0", "ATDP", "ATDPN"],
+    "fixedProtocolCandidate": "ATSP6",
+    "status": "ATSP6 is not selected automatically; the app detects the protocol and retries only on a fresh connection"
+  },
+  "autoSleep": {
+    "elmLowPowerCmd": "ATLP",
+    "defaultCutoffVoltage": 12.2,
+    "defaultSleepDelaySeconds": 300,
+    "wakeVoltageThreshold": 13.1,
+    "enabled": false,
+    "status": "not implemented; thresholds and adapter command have not been validated"
+  },
+  "ecus": [
+    {
+      "code": "P1",
+      "name": "ECM (Engine 2GR-FE)",
+      "tx": "7E0",
+      "rx": "7E8",
+      "status": "user-provided-unverified"
+    },
+    {
+      "code": "P2",
+      "name": "TCM (Gearbox U660E)",
+      "tx": "7E1",
+      "rx": "7E9",
+      "status": "user-provided-unverified"
+    },
+    {
+      "code": "P3",
+      "name": "ABS / VSC / TRAC",
+      "tx": "7B0",
+      "rx": "7B8",
+      "status": "user-provided-unverified"
+    },
+    {
+      "code": "P4",
+      "name": "EPS (Power Steering)",
+      "tx": "7A1",
+      "rx": "7A9",
+      "status": "user-provided-unverified"
+    },
+    {
+      "code": "P5",
+      "name": "SAS (Steering Angle)",
+      "tx": "7B4",
+      "rx": "7BC",
+      "status": "user-provided-unverified"
+    },
+    {
+      "code": "P6",
+      "name": "SRS (Airbag)",
+      "tx": "780",
+      "rx": "788",
+      "status": "user-provided-unverified"
+    },
+    {
+      "code": "P7",
+      "name": "IC (Instrument Cluster)",
+      "tx": "7C0",
+      "rx": "7C8",
+      "status": "user-provided-unverified"
+    },
+    {
+      "code": "P8",
+      "name": "A/C (Dual Climate)",
+      "tx": "7C4",
+      "rx": "7CC",
+      "status": "user-provided-unverified"
+    },
+    {
+      "code": "P9",
+      "name": "BCM / SmartKey / TPMS",
+      "tx": "750",
+      "rx": "758",
+      "status": "user-provided-unverified"
+    },
+    {
+      "code": "P10",
+      "name": "PCS / Radar Cruise",
+      "tx": "7D0",
+      "rx": "7D8",
+      "status": "user-provided-unverified"
+    }
+  ],
+  "source": "User-provided ECU database attachment. Candidate addresses are reference data only and are not auto-probed or used for write operations."
+}
