@@ -221,14 +221,6 @@ class MainActivity : Activity() {
             bottomMargin = dp(14)
         }
     }
-    val txHeaderProbe = command("ATSH7E0", 1800)
-    if (!isElmFailure(txHeaderProbe) && txHeaderProbe.contains("OK", ignoreCase = true)) {
-        val rxFilterProbe = command("ATCRA7E8", 1800)
-        val clearFilter = command("ATCRA", 1800)
-        adapterSupportsCanHeaders =
-            !isElmFailure(rxFilterProbe) && rxFilterProbe.contains("OK", ignoreCase = true) &&
-                !isElmFailure(clearFilter) && clearFilter.contains("OK", ignoreCase = true)
-    }
 
     private fun actionButton(
         label: String,
@@ -1388,11 +1380,22 @@ class MainActivity : Activity() {
             ) {
                 throw IOException("فشل تهيئة ELM327 عند $cmd: ${response.ifBlank { "بدون رد" }}")
             }
-            if (cmd in setOf("ATE0", "ATL0", "ATS0", "ATH1", "ATAT2", "ATST64", "ATSP0") &&
+            if (cmd in setOf(
+                    "ATE0", "ATL0", "ATS0", "ATH1", "ATAT2", "ATST64",
+                    "ATSP$protocolPreset"
+                ) &&
                 !response.contains("OK", ignoreCase = true)
             ) {
                 throw IOException("لم يؤكد المحول الأمر $cmd: ${response.trim()}")
             }
+        }
+        val txHeaderProbe = command("ATSH7E0", 1800)
+        if (!isElmFailure(txHeaderProbe) && txHeaderProbe.contains("OK", ignoreCase = true)) {
+            val rxFilterProbe = command("ATCRA7E8", 1800)
+            val clearFilter = command("ATCRA", 1800)
+            adapterSupportsCanHeaders =
+                !isElmFailure(rxFilterProbe) && rxFilterProbe.contains("OK", ignoreCase = true) &&
+                    !isElmFailure(clearFilter) && clearFilter.contains("OK", ignoreCase = true)
         }
     }
 
