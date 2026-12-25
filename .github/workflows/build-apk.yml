@@ -27,6 +27,6 @@ jobs:
       - name: Upload Avalon 2015 APK
         uses: actions/upload-artifact@v4
         with:
-          name: Ahmad-Hadri-OBD2-APK-v14
+          name: Ahmad-Hadri-OBD2-APK-v15
           path: avalon/build/outputs/apk/debug/avalon-debug.apk
           if-no-files-found: error

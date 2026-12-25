@@ -57,6 +57,8 @@ class MainActivity : Activity() {
         val rpm: String,
         val speed: String,
         val coolant: String,
+        val atfTemp1: String,
+        val atfTemp2: String,
         val load: String,
         val throttle: String,
         val voltage: String,
@@ -79,7 +81,7 @@ class MainActivity : Activity() {
             "Toyota Avalon 2015",
             "2GR-FE • 3.5L V6",
             "عام",
-            "OBD-II القياسي • CAN auto"
+            "CAN 11-bit • ATSP6 • 2182/0142"
         ),
         VehicleProfile(
             "toyota-hilux-2015-gcc-27-petrol",
@@ -340,6 +342,8 @@ class MainActivity : Activity() {
         metric("rpm", "سرعة المحرك", "RPM")
         metric("speed", "سرعة السيارة", "كم/س")
         metric("coolant", "حرارة المحرك", "°C")
+        metric("atf1", "زيت القير — حساس 1", "°C")
+        metric("atf2", "زيت القير — المحول", "°C")
         metric("load", "حمل المحرك", "%")
         metric("throttle", "فتحة الخانق", "%")
         metric("voltage", "جهد البطارية", "V")
@@ -405,6 +409,25 @@ class MainActivity : Activity() {
             { readDtcMode("0A", "4A", "الأكواد الدائمة") }
         )
         addOperationButton(dtcCard, "مسح أكواد المحرك", false) { confirmClear() }
+        if (selectedVehicle.id == "toyota-avalon-2015") {
+            dtcCard.addView(text("Toyota Enhanced DTC • قراءة فقط", 12f, mint, true).apply {
+                setPadding(0, dp(10), 0, dp(3))
+            })
+            addOperationPair(
+                dtcCard,
+                "المحرك 7E0",
+                { readEnhancedDtc("ECM • المحرك", "7E0", "7E8", "1902AF") },
+                "ABS / VSC",
+                { readEnhancedDtc("ABS / VSC", "7B0", "7B8", "1902FF") }
+            )
+            addOperationPair(
+                dtcCard,
+                "SRS • الوسائد",
+                { readEnhancedDtc("SRS • الوسائد", "780", "788", "1902FF") },
+                "المكيف",
+                { readEnhancedDtc("نظام التكييف", "7C4", "7CC", "1902FF") }
+            )
+        }
         page.addView(dtcCard)
 
         val testsCard = card()
@@ -1253,7 +1276,8 @@ class MainActivity : Activity() {
     }
 
     private fun initializeElm() {
-        val initCommands = listOf("ATZ", "ATE0", "ATL0", "ATS0", "ATH1", "ATSP0")
+        val initProtocol = if (selectedVehicle.id == "toyota-avalon-2015") "ATSP6" else "ATSP0"
+        val initCommands = listOf("ATZ", "ATE0", "ATL0", "ATS0", "ATH1", initProtocol)
         initCommands.forEachIndexed { index, cmd ->
             val response = command(cmd, if (index == 0) 5000 else 2000)
             if (isElmFailure(response) || response.isBlank()) {
@@ -1427,6 +1451,17 @@ class MainActivity : Activity() {
         val coolantData = pidBytes(coolantRaw, 0x05, 1)
         val coolant = coolantData
             ?.firstOrNull()?.minus(40)?.toString() ?: "غير متاح"
+        val atfData = if (selectedVehicle.id == "toyota-avalon-2015") {
+            enhancedPidBytes(enhancedHeaderCommand("7E0", "2182"), "6182", 4)
+        } else {
+            null
+        }
+        val atfTemp1 = atfData?.let {
+            "%.1f".format(Locale.US, (((it[0] * 256) + it[1]) * 0.01) - 40.0)
+        } ?: "غير متاح"
+        val atfTemp2 = atfData?.let {
+            "%.1f".format(Locale.US, (((it[2] * 256) + it[3]) * 0.01) - 40.0)
+        } ?: "غير متاح"
         val load = pidBytes(fastCommand("0104"), 0x04, 1)
             ?.firstOrNull()?.let { "%d".format(Locale.US, it * 100 / 255) } ?: "غير متاح"
         val throttle = pidBytes(fastCommand("0111"), 0x11, 1)
@@ -1452,7 +1487,19 @@ class MainActivity : Activity() {
         } else {
             setConnectionStage(ConnectionStage.CONNECTION_FAILED, connectionFailure)
         }
-        return LiveValues(rpm, speed, coolant, load, throttle, voltage, fuelPressure, intakeTemp, maf)
+        return LiveValues(
+            rpm,
+            speed,
+            coolant,
+            atfTemp1,
+            atfTemp2,
+            load,
+            throttle,
+            voltage,
+            fuelPressure,
+            intakeTemp,
+            maf
+        )
     }
 
     private fun fastCommand(cmd: String): String =
@@ -1480,6 +1527,8 @@ class MainActivity : Activity() {
         metricViews["rpm"]?.text = values.rpm
         metricViews["speed"]?.text = values.speed
         metricViews["coolant"]?.text = values.coolant
+        metricViews["atf1"]?.text = values.atfTemp1
+        metricViews["atf2"]?.text = values.atfTemp2
         metricViews["load"]?.text = values.load
         metricViews["throttle"]?.text = values.throttle
         metricViews["voltage"]?.text = values.voltage
@@ -1498,6 +1547,8 @@ class MainActivity : Activity() {
             "سرعة OBD-II: ${values.speed} كم/س\n" +
             "سرعة GPS: ${gpsSpeedKph?.let { "%.1f كم/س".format(Locale.getDefault(), it) } ?: "غير متاحة"}\n" +
             "حرارة سائل التبريد: ${values.coolant} °C\n" +
+            "حرارة زيت القير (حساس 1): ${values.atfTemp1} °C\n" +
+            "حرارة زيت القير (حساس المحول): ${values.atfTemp2} °C\n" +
             "حرارة هواء السحب: ${values.intakeTemp} °C\n" +
             "تدفق الهواء MAF: ${values.maf} g/s\n" +
             "ضغط الوقود (PID 0A): ${values.fuelPressure} kPa\n" +
@@ -1520,7 +1571,7 @@ class MainActivity : Activity() {
         logging.set(true)
         synchronized(logLock) {
             if (logRows.isEmpty()) {
-                logRows.add("timestamp,rpm,obd_speed_kmh,gps_speed_kmh,coolant_c,intake_c,maf_g_s,fuel_pressure_kpa,engine_load_pct,throttle_pct,voltage_v")
+                logRows.add("timestamp,rpm,obd_speed_kmh,gps_speed_kmh,coolant_c,atf1_c,atf2_c,intake_c,maf_g_s,fuel_pressure_kpa,engine_load_pct,throttle_pct,voltage_v")
             }
         }
         loggingButton.text = "إيقاف تسجيل البيانات"
@@ -1538,6 +1589,8 @@ class MainActivity : Activity() {
                         values.speed,
                         gps,
                         values.coolant,
+                        values.atfTemp1,
+                        values.atfTemp2,
                         values.intakeTemp,
                         values.maf,
                         values.fuelPressure,
@@ -1626,6 +1679,37 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun enhancedPidBytes(raw: String, marker: String, count: Int): List<Int>? {
+        val compact = raw.uppercase().replace(Regex("[^0-9A-F]"), "")
+        val start = compact.indexOf(marker)
+        val dataStart = start + marker.length
+        if (start < 0 || compact.length < dataStart + count * 2) return null
+        return try {
+            (0 until count).map { offset ->
+                compact.substring(dataStart + offset * 2, dataStart + offset * 2 + 2).toInt(16)
+            }
+        } catch (_: NumberFormatException) {
+            null
+        }
+    }
+
+    private fun enhancedHeaderCommand(header: String, commandText: String): String =
+        try {
+            command("ATSH$header", 1800)
+            command(commandText, 2500).also {
+                command("ATSH7E0", 1800)
+            }
+        } catch (error: Exception) {
+            try {
+                command("ATSH7E0", 1800)
+            } catch (_: Exception) {
+            }
+            if (error is java.net.SocketTimeoutException || error is IOException) {
+                markConnectionLost(error.message ?: "انقطع رد المحول أثناء قراءة PID معزز.")
+            }
+            "TIMEOUT: ${error.message ?: "تعذر استلام رد"}"
+        }
+
     private fun readCodes() {
         readDtcMode("03", "43", "الأكواد المخزنة")
     }
@@ -1642,6 +1726,54 @@ class MainActivity : Activity() {
             }
             showResult("$title • Mode $mode", detail)
         }
+    }
+
+    private fun readEnhancedDtc(name: String, txHeader: String, rxHeader: String, readCommand: String) {
+        if (selectedVehicle.id != "toyota-avalon-2015") {
+            showResult("Toyota Enhanced DTC", "هذا المسار موثق فقط لملف Toyota Avalon 2015.")
+            return
+        }
+        runOperation("قراءة $name", {
+            command("ATSH$txHeader", 1800)
+            command("ATCRA$rxHeader", 1800)
+            try {
+                command(readCommand, 5000)
+            } finally {
+                try {
+                    command("ATSH7E0", 1800)
+                    command("ATCRA", 1800)
+                } catch (_: Exception) {
+                }
+            }
+        }) { raw ->
+            val codes = decodeEnhancedDtc(raw)
+            val detail = when {
+                codes == null -> "لم يُفهم رد UDS هذا تلقائيًا.\nTX=$txHeader • RX=$rxHeader\nرد المحول:\n$raw"
+                codes.isEmpty() -> "لا توجد أكواد معززة واضحة؛ أو أن الوحدة لم تدعم الأمر.\nTX=$txHeader • RX=$rxHeader"
+                else -> codes.joinToString("\n\n") { "$it — رمز Toyota معزّز؛ يلزم مرجع Toyota لتفسيره" }
+            }
+            showResult("$name • UDS $readCommand", detail)
+        }
+    }
+
+    private fun decodeEnhancedDtc(raw: String): List<String>? {
+        val compact = raw.uppercase().replace(Regex("[^0-9A-F]"), "")
+        val start = compact.indexOf("5902")
+        if (start < 0) return null
+        val payload = compact.substring(start + 4)
+        val codes = linkedSetOf<String>()
+        var index = 0
+        while (index + 6 <= payload.length) {
+            val candidate = payload.substring(index, index + 6)
+            if (
+                candidate.all { it in '0'..'9' || it in 'A'..'F' } &&
+                candidate != "000000"
+            ) {
+                codes.add(candidate.chunked(2).joinToString("-"))
+            }
+            index += 6
+        }
+        return codes.toList()
     }
 
     private fun decodeDtc(raw: String, responseCode: String): List<String>? {
