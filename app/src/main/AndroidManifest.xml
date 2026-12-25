@@ -3,7 +3,7 @@
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
-    <application android:icon="@drawable/app_icon" android:theme="@style/AppTheme" android:label="أحمد صغير فحص" android:usesCleartextTraffic="false">
+    <application android:icon="@drawable/app_icon" android:theme="@style/AppTheme" android:label="احمد حاضري obd2" android:usesCleartextTraffic="false">
         <activity android:name=".MainActivity" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

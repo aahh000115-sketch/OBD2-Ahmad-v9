@@ -241,8 +241,8 @@ class MainActivity : Activity() {
         val titleColumn = LinearLayout(this@MainActivity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(11), 0, dp(8), 0)
-            addView(text("أحمد صغير فحص", 19f, white, true))
-            vehicleHeader = text("PRO MAX", 10f, muted, true)
+            addView(text("احمد حاضري obd2", 19f, white, true))
+            vehicleHeader = text("OBD2", 10f, muted, true)
             addView(vehicleHeader)
             updateVehicleLabels()
         }
@@ -348,7 +348,7 @@ class MainActivity : Activity() {
     private fun updateVehicleLabels() {
         if (::vehicleHeader.isInitialized) {
             vehicleHeader.text =
-                "PRO MAX • ${selectedVehicle.displayName} • ${selectedVehicle.market}"
+                "OBD2 • ${selectedVehicle.displayName} • ${selectedVehicle.market}"
         }
         if (::vehicleDetails.isInitialized) {
             vehicleDetails.text = selectedVehicle.engine

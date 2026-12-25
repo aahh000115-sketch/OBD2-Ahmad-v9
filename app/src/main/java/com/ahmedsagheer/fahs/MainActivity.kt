@@ -84,7 +84,7 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(dp(54), dp(54))
         }
         val brand = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12),0,0,0) }
-        brand.addView(text("أحمد صغير فحص", 23f, white, true))
+        brand.addView(text("احمد حاضري obd2", 23f, white, true))
         brand.addView(text("مركز فحص وتشخيص OBD-II", 12f, muted))
         header.addView(mark); header.addView(brand, LinearLayout.LayoutParams(0,-2,1f))
         header.addView(text("V3.0", 11f, 0xFF8FB3FF.toInt(), true))
@@ -174,7 +174,7 @@ class MainActivity : Activity() {
         )
         safety.setPadding(dp(4), dp(3), dp(4), dp(8))
         page.addView(safety)
-        page.addView(text("أحمد صغير فحص  •  أداة مساعدة وليست بديلًا عن الفحص الفني", 10f, muted).apply { gravity = Gravity.CENTER })
+        page.addView(text("احمد حاضري obd2  •  أداة مساعدة وليست بديلًا عن الفحص الفني", 10f, muted).apply { gravity = Gravity.CENTER })
         scroll.addView(page); setContentView(scroll)
     }
 
